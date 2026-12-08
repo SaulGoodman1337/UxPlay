@@ -57,9 +57,12 @@ table{border-collapse:collapse;width:100%;font-size:12px}td{padding:3px 4px;bord
 <script>
 const $=id=>document.getElementById(id);let since=0;
 $('tok').value=localStorage.tok||'';
-function saveTok(){localStorage.tok=$('tok').value;init()}
+function saveTok(){localStorage.tok=$('tok').value.replace(/\s+/g,'');$('tok').value=localStorage.tok;init()}
 function hdr(){return{'Authorization':'Bearer '+(localStorage.tok||'')}}
-async function api(p,o={}){o.headers=Object.assign(hdr(),o.headers||{});const r=await fetch(p,o);return r.json()}
+async function api(p,o={}){o.headers=Object.assign(hdr(),o.headers||{});const r=await fetch(p,o);let j;
+ try{j=await r.json()}catch(e){j={ok:false,reply:'err HTTP '+r.status}}
+ if(r.status==401)j.reply='err Token fehlt oder falsch (oben eintragen und speichern)';
+ j.lines=j.lines||[];j.data=j.data||{};return j}
 async function c(cmd){cmd=cmd.trim();if(!cmd)return;$('out').textContent='> '+cmd+'\n…';
  try{const j=await api('/api/cmd',{method:'POST',body:cmd,headers:{'Content-Type':'text/plain'}});
  $('out').innerHTML='&gt; '+esc(cmd)+'\n'+j.lines.map(esc).join('\n')+(j.lines.length?'\n':'')+'<span class="'+(j.ok?'ok':'bad')+'">'+esc(j.reply)+'</span>';return j}
@@ -67,10 +70,10 @@ async function c(cmd){cmd=cmd.trim();if(!cmd)return;$('out').textContent='> '+cm
 function k(n){return c('key '+n)}
 function esc(s){return String(s).replace(/[&<>]/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[m]))}
 async function info(){const j=await c('tvinfo 0');if(!j)return;$('info').innerHTML=Object.entries(j.data).map(([a,b])=>'<tr><td>'+esc(a)+'</td><td>'+esc(b)+'</td></tr>').join('')}
-async function macros(){const j=await api('/api/macros');if(!j.lines)return;$('mac').innerHTML=j.lines.map(n=>'<tr><td>'+esc(n)+'</td><td><button onclick="c(\'play '+n+'\')">▶</button><button onclick="c(\'macro show '+n+'\')">zeigen</button><button onclick="c(\'macro del '+n+'\').then(macros)">✕</button></td></tr>').join('')}
-async function status(){try{const j=await api('/api/status');$('st').textContent=j.ok?j.reply.slice(3):'Token falsch?'}catch(e){$('st').textContent='offline'}}
-async function poll(){try{const j=await api('/api/log?since='+since);if(j.lines){since=j.next;const l=$('log');for(const x of j.lines)l.textContent+=(x.ms/1000).toFixed(1)+' '+x.text+'\n';l.scrollTop=l.scrollHeight}}catch(e){}setTimeout(poll,1000)}
-async function fill(id,p){const j=await api(p);if(!j.lines)return;$(id).innerHTML=j.lines.map(l=>{const [h,n]=l.split(' ');return'<option value="'+n+'">'+n+' ('+h+')</option>'}).join('')}
+async function macros(){const j=await api('/api/macros');if(!j.ok)return;$('mac').innerHTML=j.lines.map(n=>'<tr><td>'+esc(n)+'</td><td><button onclick="c(\'play '+n+'\')">▶</button><button onclick="c(\'macro show '+n+'\')">zeigen</button><button onclick="c(\'macro del '+n+'\').then(macros)">✕</button></td></tr>').join('')}
+async function status(){try{const j=await api('/api/status');$('st').textContent=j.ok?j.reply.slice(3):j.reply}catch(e){$('st').textContent='offline'}}
+async function poll(){try{const j=await api('/api/log?since='+since);if(j.next!==undefined){since=j.next;const l=$('log');for(const x of j.lines)l.textContent+=(x.ms/1000).toFixed(1)+' '+x.text+'\n';l.scrollTop=l.scrollHeight}}catch(e){}setTimeout(poll,1000)}
+async function fill(id,p){const j=await api(p);if(!j.ok)return;$(id).innerHTML=j.lines.map(l=>{const [h,n]=l.split(' ');return'<option value="'+n+'">'+n+' ('+h+')</option>'}).join('')}
 async function upd(){const f=$('fw').files[0];if(!f)return;$('upst').textContent=' lädt…';const fd=new FormData();fd.append('firmware',f);
  try{const r=await fetch('/api/update',{method:'POST',headers:hdr(),body:fd});const j=await r.json();$('upst').textContent=' '+j.reply}catch(e){$('upst').textContent=' Fehler: '+e}}
 function init(){status();macros();fill('ops','/api/ops');fill('keys','/api/keys')}
