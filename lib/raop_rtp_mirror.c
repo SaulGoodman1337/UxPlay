@@ -305,6 +305,7 @@ raop_rtp_mirror_thread(void *arg)
                 logger_log(raop_rtp_mirror->logger, LOGGER_DEBUG,
                            "raop_rtp_mirror tcp socket was closed by client (recv returned 0); got %d bytes of 128 byte header",readstart);
                 FD_CLR(stream_fd, &rfds);
+                CLOSESOCKET(stream_fd);
                 stream_fd = -1;
                 continue;
             } else if (payload == NULL && ret == -1) {
@@ -853,6 +854,10 @@ raop_rtp_mirror_thread(void *arg)
     // Ensure running reflects the actual state
     MUTEX_LOCK(raop_rtp_mirror->run_mutex);
     raop_rtp_mirror->running = false;
+    if (raop_rtp_mirror->mirror_data_sock != -1) {
+        CLOSESOCKET(raop_rtp_mirror->mirror_data_sock);
+        raop_rtp_mirror->mirror_data_sock = -1;
+    }
     MUTEX_UNLOCK(raop_rtp_mirror->run_mutex);
     if (raop_rtp_mirror->callbacks.mirror_video_running) {
         raop_rtp_mirror->callbacks.mirror_video_running(raop_rtp_mirror->callbacks.cls, false);
@@ -864,7 +869,6 @@ raop_rtp_mirror_thread(void *arg)
     }
 
     if (unsupported_codec) {
-        CLOSESOCKET(raop_rtp_mirror->mirror_data_sock);
         raop_rtp_mirror_stop(raop_rtp_mirror);
         raop_rtp_mirror->callbacks.video_reset(raop_rtp_mirror->callbacks.cls, RESET_TYPE_RTP_SHUTDOWN);
     }
