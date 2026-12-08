@@ -29,6 +29,7 @@ bool g_was_connected = false;
 bool g_ota_started = false;
 bool g_upload_auth = false;
 bool g_upload_ok = false;
+bool g_server_started = false;
 
 class StringPrint : public Print {
  public:
@@ -162,7 +163,9 @@ String new_token() {
 }
 
 void wifi_connect() {
-  WiFi.disconnect(true);
+  // Vor dem ersten WiFi.mode() existiert der TCP/IP-Stack noch nicht: dann weder
+  // disconnect() noch Sockets (WebServer) anfassen, sonst lwIP-Assert und Reboot.
+  if (WiFi.getMode() != WIFI_OFF) WiFi.disconnect(true);
   g_was_connected = false;
   if (!g_enabled || !g_ssid.length()) {
     WiFi.mode(WIFI_OFF);
@@ -293,8 +296,7 @@ void net_begin() {
     g_token = new_token();
     np.putString("token", g_token);
   }
-  setup_routes();
-  server.begin();
+  setup_routes();  // server.begin() erst nach der ersten WLAN-Verbindung
   wifi_connect();
 }
 
@@ -302,6 +304,10 @@ void net_loop() {
   bool connected = g_enabled && WiFi.status() == WL_CONNECTED;
   if (connected && !g_was_connected) {
     emit("ev wifi connected ip=%s rssi=%d host=%s.local", WiFi.localIP().toString().c_str(), WiFi.RSSI(), g_host.c_str());
+    if (!g_server_started) {
+      server.begin();
+      g_server_started = true;
+    }
     if (!g_ota_started) ota_begin();
   } else if (!connected && g_was_connected) {
     emit("ev wifi disconnected");
@@ -338,6 +344,7 @@ bool net_command(const char *cmd, const char *arg, Print &out) {
     } else if (a == "reconnect") {
       wifi_connect();
     } else if (a == "scan") {
+      if (WiFi.getMode() == WIFI_OFF) WiFi.mode(WIFI_STA);
       int n = WiFi.scanNetworks();
       for (int i = 0; i < n; ++i) out.printf("# ssid=\"%s\" rssi=%d ch=%d\n", WiFi.SSID(i).c_str(), WiFi.RSSI(i), WiFi.channel(i));
       WiFi.scanDelete();
