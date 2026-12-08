@@ -78,13 +78,12 @@ Sicherheitspatches), damit `libgstcodecs` exakt zur `libgstva.so` des Systems pa
 
 ## Build und Release
 
-- Jeder Push auf `master` baut in `debian:trixie` (Workflow „LXC-Build“) und hängt das
-  Paket als Artefakt an den Lauf.
-- Ein Tag `lxc-<uxplay-version>-<n>` erzeugt ein Release, aus dem der Installer lädt:
-
-  ```bash
-  git tag lxc-1.74-2 && git push origin lxc-1.74-2
-  ```
+- Jeder Push auf `master` baut in `debian:trixie` (Workflow „LXC-Build“) und
+  veröffentlicht bei Erfolg automatisch ein Release `lxc-<uxplay-version>-<laufnummer>`.
+  Den Tag setzt die Action auf den gebauten Commit; `install.sh` findet es als neuestes
+  Release.
+- Ein selbst gepushter Tag `lxc-*` erzeugt ein Release unter diesem Namen.
+- Pull Requests und manuelle Läufe erzeugen nur ein Artefakt am Lauf.
 
 Paketinhalt: `bin/uxplay`, `lib/libgstcodecs-1.0.so.0*`, `plugins/libgstkms.so`,
 `systemd/`, `install.sh`, `BUILDINFO` (Commit, Debian-Version von gst-plugins-bad,

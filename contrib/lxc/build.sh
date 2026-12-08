@@ -130,6 +130,7 @@ cat "$PKG/BUILDINFO"
 tar -C "$WORK" -czf "$DIST/$NAME.tar.gz" "$NAME"
 (cd "$DIST" && sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256")
 echo "$NAME" > "$DIST/NAME"
+cp "$PKG/BUILDINFO" "$DIST/BUILDINFO"
 {
     echo "UxPlay mit Low-Latency-Patches für den uxplay-LXC (Debian 13, amd64)."
     echo
@@ -139,7 +140,7 @@ echo "$NAME" > "$DIST/NAME"
     echo
     echo '```bash'
     echo "curl -fsSLO https://raw.githubusercontent.com/${GITHUB_REPOSITORY:-SaulGoodman1337/UxPlay}/master/contrib/lxc/install.sh"
-    echo "bash install.sh --tag ${GITHUB_REF_NAME:-<tag>}"
+    echo "bash install.sh            # installiert das neueste Release"
     echo '```'
     echo
     echo "Inhalt (SHA256):"
