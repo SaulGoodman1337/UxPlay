@@ -1206,7 +1206,8 @@ static void print_info (char *name) {
     printf("-ca [<fn>]In Audio (ALAC) mode, render cover-art [or write to file <fn>]\n");
     printf("-md <fn>  In Airplay Audio (ALAC) mode, write metadata text to file <fn>\n");
     printf("-reset n  Reset after n seconds of client silence (default n=%d, 0=never)\n", MISSED_FEEDBACK_LIMIT);
-    printf("-video-timeout n  Reset after n seconds without video data (0=off)\\n");
+    printf("-video-timeout n  Reset n secs after video stream ends while client stays\n");
+    printf("          connected (dead network path, socket closed); 0=off (default)\n");
     printf("-nofreeze Do NOT leave frozen screen in place after reset\n");
     printf("-nc       Do NOT  Close video window when client stops mirroring\n");
     printf("-nc no    Cancel the -nc option (DO close video window) \n");
@@ -1952,7 +1953,7 @@ static void parse_arguments (int argc, char *argv[]) {
                 exit(1);
             }
             if (!get_value(argv[++i], &video_timeout_seconds)) {
-                fprintf(stderr, "Invalid video timeout\\n");
+                fprintf(stderr, "Invalid video timeout\n");
                 exit(1);
             }
         } else if (arg == "-reset") {
