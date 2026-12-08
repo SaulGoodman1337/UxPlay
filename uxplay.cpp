@@ -453,6 +453,95 @@ FILE* fopen600(const char* filename, const char* mode) {
 }
 
 
+/* -hook <fn>: report connection events to an external executable, e.g. to
+ * switch a TV on via HDMI-CEC. Calls run asynchronously in a single worker
+ * thread, strictly in order, each with a 15 s timeout:
+ *   fn client <name> <model> <deviceID>   client admitted (stream setup)
+ *   fn video-start | video-stop           mirror video stream started/ended
+ *   fn disconnect                         last client disconnected          */
+static std::string hook_script = "";
+#ifndef _WIN32
+#include <spawn.h>
+#include <sys/wait.h>
+#include <signal.h>
+#include <errno.h>
+#include <mutex>
+#include <condition_variable>
+#include <deque>
+#include <thread>
+extern char **environ;
+/* intentionally leaked: a condition variable with a waiting thread must not be
+ * destroyed at exit (glibc's pthread_cond_destroy would block forever) */
+struct hook_state_t {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::deque<std::vector<std::string>> queue;
+    bool worker_started = false;
+};
+static hook_state_t &hook_state = *new hook_state_t;
+
+static void hook_worker() {
+    for (;;) {
+        std::vector<std::string> args;
+        {
+            std::unique_lock<std::mutex> lock(hook_state.mutex);
+            hook_state.cv.wait(lock, [] { return !hook_state.queue.empty(); });
+            args = std::move(hook_state.queue.front());
+            hook_state.queue.pop_front();
+        }
+        args.insert(args.begin(), hook_script);
+        std::vector<char *> argv;
+        for (auto &a : args) {
+            argv.push_back(&a[0]);
+        }
+        argv.push_back(nullptr);
+        pid_t pid;
+        int rc = posix_spawn(&pid, hook_script.c_str(), nullptr, nullptr, argv.data(), environ);
+        if (rc != 0) {
+            LOGE("hook: cannot run %s: %s", hook_script.c_str(), strerror(rc));
+            continue;
+        }
+        int status = 0;
+        gint64 deadline = g_get_monotonic_time() + 15 * G_USEC_PER_SEC;
+        for (;;) {
+            pid_t r = waitpid(pid, &status, WNOHANG);
+            if (r == pid || (r < 0 && errno != EINTR)) {
+                break;
+            }
+            if (g_get_monotonic_time() > deadline) {
+                LOGE("hook: %s %s timed out, killed", hook_script.c_str(), args[1].c_str());
+                kill(pid, SIGKILL);
+                waitpid(pid, &status, 0);
+                break;
+            }
+            g_usleep(20000);
+        }
+        if (WIFEXITED(status) && WEXITSTATUS(status) != 0) {
+            LOGI("hook: %s %s exited with status %d", hook_script.c_str(), args[1].c_str(), WEXITSTATUS(status));
+        } else {
+            LOGD("hook: %s %s done", hook_script.c_str(), args[1].c_str());
+        }
+    }
+}
+
+static void run_hook(std::vector<std::string> args) {
+    if (hook_script.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(hook_state.mutex);
+    if (!hook_state.worker_started) {
+        std::thread(hook_worker).detach();
+        hook_state.worker_started = true;
+    }
+    hook_state.queue.push_back(std::move(args));
+    hook_state.cv.notify_one();
+}
+#else
+static void run_hook(std::vector<std::string> args) {
+    (void) args;
+}
+#endif
+
 static bool file_has_write_access (const char * filename) {
     bool exists = false;
     bool write = false;
@@ -1224,6 +1313,8 @@ static void print_info (char *name) {
     printf("-m [mac]  Set MAC address (also Device ID);use for concurrent UxPlays\n");
     printf("          if mac xx:xx:xx:xx:xx:xx is not given, a random MAC is used\n");
     printf("-key [fn] Store private key in $HOME/.uxplay.pem (or in file \"fn\")\n");
+    printf("-hook fn  Run executable fn on events (async, in order): \"client <name>\n");
+    printf("          <model> <deviceID>\", \"video-start\", \"video-stop\", \"disconnect\"\n");
     printf("-dacp [fn]Export client DACP information to file $HOME/.uxplay.dacp\n");
     printf("          (option to use file \"fn\" instead); used for client remote\n");
     printf("-ble [fn] For BluetoothLE beacon: write data to file ~/.uxplay.ble\n");
@@ -2191,6 +2282,18 @@ static void parse_arguments (int argc, char *argv[]) {
             } else {
                 pin_pw = 3;  //a random password (pin) will be displayed at each connection
             }
+        } else if (arg == "-hook") {
+            if (!option_has_value(i, argc, arg, argv[i+1])) exit(1);
+            hook_script = argv[++i];
+#ifdef _WIN32
+            fprintf(stderr, "option -hook is not supported on Windows\n");
+            exit(1);
+#else
+            if (access(hook_script.c_str(), X_OK) != 0) {
+                fprintf(stderr, "-hook %s: not an executable file\n", hook_script.c_str());
+                exit(1);
+            }
+#endif
         } else if (arg == "-dacp") {
             dacpfile.erase();
             if (i < argc - 1 && *argv[i+1] != '-') {
@@ -2798,6 +2901,7 @@ extern "C" void conn_destroy (void *cls) {
     open_connections--;
     LOGD("Open connections: %i", open_connections);
     if (open_connections == 0) {
+        run_hook({"disconnect"});
         last_video_us.store(0, std::memory_order_relaxed);
         if (nofreeze && use_video && remote_clock_offset != 0 && !reset_loop) {
             LOGI("FIX: Last client disconnected, resetting video pipeline");
@@ -2856,12 +2960,15 @@ extern "C" void report_client_request(void *cls, char *deviceid, char * model, c
     } else {
         *admit = true;
     }
-    if (!deviceid) {
-        return;
-    }
-    if (check_blocked_client(deviceid)) {
+    if (deviceid && check_blocked_client(deviceid)) {
         *admit = false;
         LOGI("*** attempt to connect by blocked client (clientID %s): DENIED\n", deviceid);
+    }
+    if (*admit) {
+        run_hook({"client", name ? name : "", model ? model : "", deviceid ? deviceid : ""});
+    }
+    if (!deviceid) {
+        return;
     }
     // Pass device model to renderer for device frame display
     if (*admit && use_video) {
@@ -2938,6 +3045,7 @@ extern "C" void mirror_video_running  (void *cls, bool is_running) {
     /* Watchdog fix: always track the video stream, not only for the D-Bus screensaver. */
     mirror_stream_running = is_running;
     mirror_stream_stopped_us = is_running ? 0 : g_get_monotonic_time();
+    run_hook({is_running ? "video-start" : "video-stop"});
 #ifdef DBUS
     if (scrsv == 1) {
         dbus_screensaver_inhibiter(is_running);

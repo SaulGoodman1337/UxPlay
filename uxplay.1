@@ -195,6 +195,12 @@ UxPlay 1.74: An open\-source AirPlay mirroring (+ audio streaming) server:
 \fB\-key\fI [fn]\fR Store private key in $HOME/.uxplay.pem (or in file "fn")
 .PP
 .TP
+\fB\-hook\fI fn\fR Run executable fn on events (asynchronously, in order):
+.IP
+   "client <name> <model> <deviceID>", "video-start", "video-stop",
+   "disconnect" (last client gone). E.g. switch a TV on via HDMI-CEC.
+.PP
+.TP
 \fB\-dacp\fI [fn]\fRExport client DACP information to file $HOME/.uxplay.dacp
 .IP
    (option to use file "fn" instead); used for client remote.
