@@ -36,6 +36,7 @@ Basis: FDH2/UxPlay `dcbeb07` (1.74). Jede Änderung ist ein eigener Commit mit B
 | `contrib/lxc: systemd-Unit und Overrides …` | `systemd/` |
 | `contrib/lxc: Installer …` | `install.sh` |
 | `contrib/lxc: Build-Skript und GitHub-Actions-Workflow` | `build.sh`, `.github/workflows/lxc-build.yml` |
+| `Neue Option -hook …` | Verbindungsereignisse an ein Skript; HDMI-CEC per ESP32-S2: [esp32-s2-mini-cec-bridge](https://github.com/SaulGoodman1337/esp32-s2-mini-cec-bridge) |
 
 ### Watchdog (`-video-timeout n`)
 
