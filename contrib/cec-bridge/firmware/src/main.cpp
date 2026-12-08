@@ -1197,13 +1197,36 @@ void setup() {
 
   g_fs_ok = LittleFS.begin(true);  // formatiert beim ersten Start
 
+  // Recovery ohne USB: 3x Strom aus/an, jeweils innerhalb von 10 s nach dem Start
+  // -> Setup-AP mit Token-Anzeige. Der Zähler wird nach 10 s Laufzeit gelöscht.
+  uint8_t boots = prefs.getUChar("bootcnt", 0) + 1;
+  prefs.putUChar("bootcnt", boots >= 3 ? 0 : boots);
+  bool recovery = boots >= 3;
+  pinMode(0, INPUT_PULLUP);  // GPIO0 = BOOT-Taster: 3 s halten -> Setup-AP
+
   emit("ev boot %s gpio=%d fs=%d", kVersion, CEC_GPIO, g_fs_ok);
   net_begin();  // WLAN/OTA/Web zuerst: bleiben auch ohne funktionierendes CEC erreichbar
+  if (recovery) net_force_ap(600000);
   try_cec_init();
 
 }
 
 void loop() {
+  static bool bootcnt_cleared = false;
+  if (!bootcnt_cleared && millis() > 10000) {
+    bootcnt_cleared = true;
+    if (prefs.getUChar("bootcnt", 0)) prefs.putUChar("bootcnt", 0);
+  }
+  static uint32_t boot_btn_since = 0;
+  if (digitalRead(0) == LOW) {
+    if (!boot_btn_since) boot_btn_since = millis() | 1;
+    if (millis() - boot_btn_since > 3000) {
+      boot_btn_since = 0xFFFFFFFF;  // nur einmal pro Druck
+      net_force_ap(600000);
+    }
+  } else {
+    boot_btn_since = 0;
+  }
   static uint32_t last_init_try = 0;
   if (!cec::ready() && millis() - last_init_try > 10000) {
     last_init_try = millis();

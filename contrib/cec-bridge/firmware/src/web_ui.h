@@ -90,6 +90,7 @@ input,select,button{width:100%;box-sizing:border-box;padding:10px;border-radius:
 button{background:#3b82f6;border:0;margin-top:16px;cursor:pointer}small{color:#8a9099}#msg{margin-top:16px;white-space:pre-wrap}
 code{background:#0d1014;padding:2px 4px;border-radius:4px;word-break:break-all}</style></head><body><main>
 <h1>CEC-Bridge: WLAN einrichten</h1>
+<div id="cur" style="background:#1b2027;border-radius:8px;padding:10px;font-size:13px">…</div>
 <label>Netzwerk</label><select id="list" onchange="if(this.value)ssid.value=this.value"><option value="">Suche läuft…</option></select>
 <label>SSID</label><input id="ssid" autocomplete="off">
 <label>Passwort</label><input id="psk" type="password" autocomplete="off">
@@ -111,5 +112,8 @@ async function save(){const b=new URLSearchParams();for(const k of['ssid','psk',
 async function poll(host){for(let i=0;i<20;i++){await new Promise(r=>setTimeout(r,2000));
  try{const j=await(await fetch('/setup/state')).json();if(j.state=='connected'){$('msg').innerHTML+='\n\nVerbunden: http://'+j.ip+'/ bzw. http://'+host+'.local/\nDer Setup-AP schaltet sich gleich ab.';return}}catch(e){}}
  $('msg').innerHTML+='\n\nKeine Verbindung. Passwort prüfen und erneut speichern.'}
-scan();
+async function cur(){try{const j=await(await fetch('/setup/info')).json();
+ $('cur').innerHTML='API-Token: <code>'+j.token+'</code><br>WLAN: '+(j.ssid||'–')+' ('+j.state+')<br>Web-UI: http://'+j.host+'.local/';
+ $('hostname').placeholder=j.host}catch(e){$('cur').textContent=''}}
+cur();scan();
 </script></main></body></html>)HTML";

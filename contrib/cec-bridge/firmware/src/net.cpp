@@ -47,6 +47,7 @@ uint32_t g_sta_since = 0;       // seit wann ohne Verbindung (ms)
 uint32_t g_connected_at = 0;
 uint32_t g_retry_at = 0;        // im AP-Betrieb: nächster STA-Versuch
 bool g_retrying = false;
+uint32_t g_ap_forced_until = 0;      // Recovery: AP bis dahin anlassen
 uint32_t g_pending_connect_at = 0;  // nach /setup/save verzögert verbinden
 const IPAddress kApIp(192, 168, 4, 1);
 constexpr uint32_t kFallbackFirstMs = 45000;    // ohne je verbunden gewesen zu sein
@@ -355,6 +356,18 @@ void setup_routes() {
     g_pending_connect_at = millis() + 1500;
     emit("ev wifi setup saved ssid=%s", g_ssid.c_str());
   });
+  // Aktuelle Zugangsdaten für die Setup-Seite: nur über den eigenen AP (oder mit Token)
+  server.on("/setup/info", HTTP_GET, []() {
+    if (!from_ap() && !require_auth()) return;
+    String j = "{\"token\":\"";
+    json_escape(j, g_token);
+    j += "\",\"ssid\":\"";
+    json_escape(j, g_ssid);
+    j += "\",\"host\":\"";
+    json_escape(j, g_host);
+    j += String("\",\"state\":\"") + wifi_state() + "\"}";
+    server.send(200, "application/json", j);
+  });
   server.on("/setup/state", HTTP_GET, []() {
     if (!from_ap() && !require_auth()) return;
     String j = String("{\"state\":\"") + wifi_state() + "\",\"ip\":\"" +
@@ -511,7 +524,7 @@ void net_loop() {
       }
     }
     // Verbunden: AP nach kurzer Schonfrist abbauen (Setup-Seite zeigt noch die neue IP)
-    if (connected && g_ap_active && now - g_connected_at > 30000 &&
+    if (connected && g_ap_active && now - g_connected_at > 30000 && (int32_t)(now - g_ap_forced_until) >= 0 &&
         (WiFi.softAPgetStationNum() == 0 || now - g_connected_at > 120000))
       stop_ap();
   }
@@ -519,6 +532,15 @@ void net_loop() {
   if (g_ap_active) dns.processNextRequest();
   if (g_server_started) server.handleClient();
   if (g_ota_started) ArduinoOTA.handle();
+}
+
+void net_force_ap(uint32_t ms) {
+  if (!g_enabled) {
+    g_enabled = true;  // Recovery schaltet WLAN wieder ein (nicht gespeichert)
+  }
+  g_ap_forced_until = millis() + ms;
+  start_ap();
+  emit("ev wifi recovery-ap %s for %lus", g_ap_ssid.c_str(), (unsigned long)(ms / 1000));
 }
 
 void net_status(Print &out) {
@@ -556,7 +578,7 @@ bool net_command(const char *cmd, const char *arg, Print &out) {
       out.printf("ok wifi retry %lus\n", (unsigned long)(g_retry_every_ms / 1000));
       return true;
     } else if (a == "ap") {
-      start_ap();
+      net_force_ap(600000);
     } else if (a.startsWith("appsk ")) {
       String pw = a.substring(6);
       if (pw.length() < 8 || pw.length() > 63) return out.println("err wifi appsk 8..63 Zeichen"), true;

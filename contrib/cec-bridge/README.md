@@ -130,6 +130,19 @@ alle 60 s für 20 s, das bekannte Netz zu erreichen (AP+STA). Das Intervall stel
 Setup-AP, setzen die Versuche aus, weil der Kanalwechsel beim Verbinden diesen Client trennen
 würde. `wifi ap` erzwingt den AP sofort, `wifi off` schaltet WLAN und AP ganz ab.
 
+**Token vergessen, kein USB (Recovery):** Der Setup-AP lässt sich für 10 min erzwingen, auch
+wenn das WLAN steht:
+
+- 3× kurz hintereinander Strom weg und wieder an (jeder Boot unter 10 s Laufzeit; nach 10 s
+  Laufzeit wird der Zähler gelöscht), oder
+- GPIO0 (Taste „0“/BOOT am S2 mini) im laufenden Betrieb 3 s gegen GND halten, oder
+- `wifi ap` per USB bzw. API.
+
+Dann mit `tvcec-setup-XXXX` verbinden und `http://192.168.4.1/setup` öffnen. Oben steht der
+aktuelle API-Token, das WLAN und die Adresse der Web-UI. Ein neuer Token lässt sich dort
+gleich mitsetzen. Der Weg ist nur über den eigenen, WPA2-geschützten AP offen, aus dem LAN
+nicht. Wer physischen Zugriff hat, bekommt den Token, das ist hier gewollt.
+
 Per USB geht es weiterhin so:
 
 ```bash
