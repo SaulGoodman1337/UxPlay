@@ -113,6 +113,25 @@ Konfiguration: `CEC_GPIO` (Standard 5), `PWRBTN_GPIO` (Standard −1 = aus) und
 
 ### WLAN, Token, OTA
 
+**Ersteinrichtung ohne USB (Setup-AP):** Ohne gespeichertes WLAN spannt die Bridge den AP
+`tvcec-setup-XXXX` auf (XXXX = Ende der MAC). Er ist mit WPA2 geschützt, das Passwort ist
+`tvcec-setup` und lässt sich mit `wifi appsk <pw>` ändern. Nach dem Verbinden öffnet das
+Captive Portal die Seite `http://192.168.4.1/setup`. Ein DNS-Catch-all leitet jeden Hostnamen
+dorthin um, die Captive-Erkennung von iOS, macOS und Android springt also von selbst an. Auf
+der Seite gibt es eine Liste der gefundenen Netze, dazu Felder für SSID, Passwort und optional
+Token und Hostname. Nach dem Speichern zeigt sie den API-Token und verbindet sich. Steht die
+Verbindung, geht der AP nach 30 s aus. `/setup` ist ohne Token nur über den eigenen AP
+erreichbar, aus dem LAN braucht es den Token.
+
+**Fallback:** Ist ein WLAN gespeichert, aber nicht erreichbar, geht der AP ebenfalls an: beim
+Start nach 45 s, bei Verbindungsverlust nach 2 min. Solange der AP läuft, versucht die Bridge
+alle 60 s für 20 s, das bekannte Netz zu erreichen (AP+STA). Das Intervall stellt
+`wifi retry <s>` ein (20–3600 s). Klappt es, schaltet sie den AP ab. Hängt gerade ein Gerät am
+Setup-AP, setzen die Versuche aus, weil der Kanalwechsel beim Verbinden diesen Client trennen
+würde. `wifi ap` erzwingt den AP sofort, `wifi off` schaltet WLAN und AP ganz ab.
+
+Per USB geht es weiterhin so:
+
 ```bash
 tvctl wifi ssid MeinWLAN
 tvctl wifi psk 'geheim'

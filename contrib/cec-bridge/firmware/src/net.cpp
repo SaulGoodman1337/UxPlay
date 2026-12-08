@@ -6,9 +6,16 @@
 // zeigt ihn). Header statt Cookie/Basic-Auth: eine fremde Webseite im Browser
 // kann so keine Befehle auslösen (kein CSRF). HTTP ist unverschlüsselt, also nur
 // im eigenen LAN betreiben. Derselbe Token ist das ArduinoOTA-Passwort.
+//
+// Ohne WLAN-Konfiguration, oder wenn die Verbindung länger ausfällt, spannt die
+// Bridge einen eigenen AP "tvcec-setup-XXXX" auf (WPA2, Passwort per "wifi appsk",
+// Standard "tvcec-setup"). Ein DNS-Catch-all leitet jeden Hostnamen auf
+// 192.168.4.1 um (Captive Portal), dort liegt das Formular /setup. Nur über den
+// AP ist /setup ohne Token erreichbar.
 
 #include <Arduino.h>
 #include <ArduinoOTA.h>
+#include <DNSServer.h>
 #include <ESPmDNS.h>
 #include <Preferences.h>
 #include <Update.h>
@@ -30,6 +37,22 @@ bool g_ota_started = false;
 bool g_upload_auth = false;
 bool g_upload_ok = false;
 bool g_server_started = false;
+
+// AP-Fallback / Captive Portal
+DNSServer dns;
+String g_ap_ssid, g_ap_psk;
+bool g_ap_active = false;
+bool g_ever_connected = false;
+uint32_t g_sta_since = 0;       // seit wann ohne Verbindung (ms)
+uint32_t g_connected_at = 0;
+uint32_t g_retry_at = 0;        // im AP-Betrieb: nächster STA-Versuch
+bool g_retrying = false;
+uint32_t g_pending_connect_at = 0;  // nach /setup/save verzögert verbinden
+const IPAddress kApIp(192, 168, 4, 1);
+constexpr uint32_t kFallbackFirstMs = 45000;    // ohne je verbunden gewesen zu sein
+constexpr uint32_t kFallbackLostMs = 120000;    // Verbindung verloren
+uint32_t g_retry_every_ms = 60000;               // STA-Versuch im AP-Betrieb ("wifi retry <s>")
+constexpr uint32_t kApRetryWindowMs = 20000;
 
 class StringPrint : public Print {
  public:
@@ -162,21 +185,84 @@ String new_token() {
   return String(t);
 }
 
+// Sockets (WebServer) erst öffnen, wenn WiFi.mode() den TCP/IP-Stack gestartet
+// hat, sonst lwIP-Assert "Invalid mbox" und Reboot.
+void ensure_server() {
+  if (g_server_started) return;
+  server.begin();
+  g_server_started = true;
+}
+
+void start_ap() {
+  if (g_ap_active) return;
+  WiFi.setAutoReconnect(false);  // STA-Versuche steuert net_loop, sonst springt der AP-Kanal
+  WiFi.mode(WIFI_AP_STA);        // STA bleibt an: für Scan und Verbindungsversuche
+  WiFi.softAPConfig(kApIp, kApIp, IPAddress(255, 255, 255, 0));
+  if (!WiFi.softAP(g_ap_ssid.c_str(), g_ap_psk.c_str())) {
+    emit("ev wifi ap-failed");
+    return;
+  }
+  dns.setErrorReplyCode(DNSReplyCode::NoError);
+  dns.start(53, "*", kApIp);
+  g_ap_active = true;
+  g_retry_at = millis() + g_retry_every_ms;
+  ensure_server();
+  emit("ev wifi ap %s ip=%s", g_ap_ssid.c_str(), kApIp.toString().c_str());
+}
+
+void stop_ap() {
+  if (!g_ap_active) return;
+  dns.stop();
+  WiFi.softAPdisconnect(true);
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  g_ap_active = false;
+  emit("ev wifi ap-off");
+}
+
+void sta_begin() {
+  WiFi.setHostname(g_host.c_str());
+  WiFi.setSleep(false);  // schnellere Antworten; Strom ist über 5Vsby genug da
+  WiFi.begin(g_ssid.c_str(), g_psk.c_str());
+}
+
 void wifi_connect() {
-  // Vor dem ersten WiFi.mode() existiert der TCP/IP-Stack noch nicht: dann weder
-  // disconnect() noch Sockets (WebServer) anfassen, sonst lwIP-Assert und Reboot.
-  if (WiFi.getMode() != WIFI_OFF) WiFi.disconnect(true);
+  if (WiFi.getMode() != WIFI_OFF) WiFi.disconnect(false);  // getMode() ist vor dem Start sicher
   g_was_connected = false;
-  if (!g_enabled || !g_ssid.length()) {
+  g_retrying = false;
+  if (!g_enabled) {
+    if (g_ap_active) {
+      dns.stop();
+      g_ap_active = false;
+    }
     WiFi.mode(WIFI_OFF);
     return;
   }
-  WiFi.mode(WIFI_STA);
-  WiFi.setHostname(g_host.c_str());
-  WiFi.setSleep(false);  // schnellere Antworten; Strom ist über 5Vsby genug da
-  WiFi.setAutoReconnect(true);
-  WiFi.begin(g_ssid.c_str(), g_psk.c_str());
+  if (!g_ssid.length()) {
+    start_ap();
+    return;
+  }
+  WiFi.mode(g_ap_active ? WIFI_AP_STA : WIFI_STA);
+  WiFi.setAutoReconnect(!g_ap_active);
+  sta_begin();
+  if (g_ap_active) {
+    g_retrying = true;
+    g_retry_at = millis() + kApRetryWindowMs;
+  }
+  g_sta_since = millis();
   emit("ev wifi connecting %s", g_ssid.c_str());
+}
+
+bool from_ap() { return g_ap_active && server.client().localIP() == kApIp; }
+
+// Captive Portal: fremde Hostnamen über den AP auf das Setup umlenken
+bool captive_redirect() {
+  if (!from_ap()) return false;
+  String host = server.hostHeader();
+  if (host == kApIp.toString() || host.startsWith(g_host + ".")) return false;
+  server.sendHeader("Location", String("http://") + kApIp.toString() + "/setup", true);
+  server.send(302, "text/plain", "");
+  return true;
 }
 
 void ota_begin() {
@@ -193,6 +279,7 @@ void ota_begin() {
 
 const char *wifi_state() {
   if (!g_enabled) return "off";
+  if (g_ap_active && WiFi.status() != WL_CONNECTED) return "ap";
   if (!g_ssid.length()) return "unconfigured";
   switch (WiFi.status()) {
     case WL_CONNECTED: return "connected";
@@ -206,7 +293,74 @@ void setup_routes() {
   static const char *hdrs[] = {"Authorization"};
   server.collectHeaders(hdrs, 1);
 
-  server.on("/", HTTP_GET, []() { server.send_P(200, "text/html; charset=utf-8", kWebUi); });
+  server.on("/", HTTP_GET, []() {
+    if (captive_redirect()) return;
+    if (from_ap() && !g_ever_connected && WiFi.status() != WL_CONNECTED) {
+      server.sendHeader("Location", "/setup", true);
+      return server.send(302, "text/plain", "");
+    }
+    server.send_P(200, "text/html; charset=utf-8", kWebUi);
+  });
+
+  // ---- WLAN-Setup (ohne Token nur über den eigenen AP) ----
+  server.on("/setup", HTTP_GET, []() {
+    if (!from_ap() && !require_auth()) return;
+    server.send_P(200, "text/html; charset=utf-8", kSetupUi);
+  });
+  server.on("/setup/scan", HTTP_GET, []() {
+    if (!from_ap() && !require_auth()) return;
+    int n = WiFi.scanNetworks();  // ~2 s; AP-Clients merken davon kaum etwas
+    String j = "[";
+    for (int i = 0; i < n; ++i) {
+      if (i) j += ',';
+      j += "{\"ssid\":\"";
+      json_escape(j, WiFi.SSID(i));
+      j += "\",\"rssi\":" + String(WiFi.RSSI(i)) + ",\"open\":" + (WiFi.encryptionType(i) == WIFI_AUTH_OPEN ? "true" : "false") + "}";
+    }
+    j += "]";
+    WiFi.scanDelete();
+    server.send(200, "application/json", j);
+  });
+  server.on("/setup/save", HTTP_POST, []() {
+    if (!from_ap() && !require_auth()) return;
+    String ssid = server.arg("ssid"), psk = server.arg("psk"), tok = server.arg("token"), host = server.arg("hostname");
+    ssid.trim();
+    tok.trim();
+    host.trim();
+    if (!ssid.length() || ssid.length() > 32 || psk.length() > 64 || (psk.length() && psk.length() < 8))
+      return server.send(400, "application/json", "{\"ok\":false,\"reply\":\"err ssid/psk ungültig (PSK 8..64 Zeichen oder leer)\"}");
+    if (tok.length() && tok.length() < 8)
+      return server.send(400, "application/json", "{\"ok\":false,\"reply\":\"err token min. 8 Zeichen\"}");
+    g_ssid = ssid;
+    g_psk = psk;
+    g_enabled = true;
+    np.putString("ssid", g_ssid);
+    np.putString("psk", g_psk);
+    np.putBool("en", true);
+    if (tok.length()) {
+      g_token = tok;
+      np.putString("token", g_token);
+    }
+    if (host.length()) {
+      g_host = host;
+      np.putString("host", g_host);
+    }
+    // Antwort zuerst ausliefern, dann verbinden (AP bleibt dabei an)
+    String j = "{\"ok\":true,\"reply\":\"ok saved\",\"token\":\"";
+    json_escape(j, g_token);
+    j += "\",\"host\":\"";
+    json_escape(j, g_host);
+    j += "\"}";
+    server.send(200, "application/json", j);
+    g_pending_connect_at = millis() + 1500;
+    emit("ev wifi setup saved ssid=%s", g_ssid.c_str());
+  });
+  server.on("/setup/state", HTTP_GET, []() {
+    if (!from_ap() && !require_auth()) return;
+    String j = String("{\"state\":\"") + wifi_state() + "\",\"ip\":\"" +
+               (WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : String("")) + "\"}";
+    server.send(200, "application/json", j);
+  });
 
   server.on("/api/cmd", HTTP_ANY, []() {
     String c = server.hasArg("cmd") ? server.arg("cmd") : server.arg("plain");
@@ -280,7 +434,16 @@ void setup_routes() {
         }
       });
 
-  server.onNotFound([]() { server.send(404, "application/json", "{\"ok\":false,\"reply\":\"err not-found\"}"); });
+  // Captive-Portal-Erkennung der Betriebssysteme (generate_204, hotspot-detect ...)
+  // landet hier und wird über den AP auf /setup umgeleitet
+  server.onNotFound([]() {
+    if (captive_redirect()) return;
+    if (from_ap()) {
+      server.sendHeader("Location", "/setup", true);
+      return server.send(302, "text/plain", "");
+    }
+    server.send(404, "application/json", "{\"ok\":false,\"reply\":\"err not-found\"}");
+  });
 }
 
 }  // namespace
@@ -292,6 +455,13 @@ void net_begin() {
   g_enabled = np.getBool("en", true);
   g_host = np.getString("host", "tvcec");
   g_token = np.getString("token", "");
+  g_ap_psk = np.getString("appsk", "tvcec-setup");
+  g_retry_every_ms = np.getUInt("retry", 60) * 1000;
+  uint8_t mac[6];
+  WiFi.macAddress(mac);
+  char apn[24];
+  snprintf(apn, sizeof(apn), "tvcec-setup-%02X%02X", mac[4], mac[5]);
+  g_ap_ssid = apn;
   if (g_token.length() < 8) {
     g_token = new_token();
     np.putString("token", g_token);
@@ -301,26 +471,59 @@ void net_begin() {
 }
 
 void net_loop() {
+  uint32_t now = millis();
   bool connected = g_enabled && WiFi.status() == WL_CONNECTED;
   if (connected && !g_was_connected) {
     emit("ev wifi connected ip=%s rssi=%d host=%s.local", WiFi.localIP().toString().c_str(), WiFi.RSSI(), g_host.c_str());
-    if (!g_server_started) {
-      server.begin();
-      g_server_started = true;
-    }
+    ensure_server();
     if (!g_ota_started) ota_begin();
+    g_ever_connected = true;
+    g_connected_at = now;
+    g_retrying = false;
   } else if (!connected && g_was_connected) {
     emit("ev wifi disconnected");
+    g_sta_since = now;
   }
   g_was_connected = connected;
-  if (connected) {
-    server.handleClient();
-    ArduinoOTA.handle();
+
+  if (g_pending_connect_at && (int32_t)(now - g_pending_connect_at) >= 0) {
+    g_pending_connect_at = 0;
+    wifi_connect();
   }
+
+  if (g_enabled && g_ssid.length()) {
+    if (!connected && !g_ap_active && now - g_sta_since > (g_ever_connected ? kFallbackLostMs : kFallbackFirstMs)) {
+      emit("ev wifi fallback-ap (keine Verbindung zu %s)", g_ssid.c_str());
+      WiFi.disconnect(false);
+      start_ap();
+    }
+    if (g_ap_active && !connected) {
+      // Im AP-Betrieb gelegentlich das konfigurierte WLAN probieren, aber nicht,
+      // solange jemand am Setup-AP hängt (der Kanalwechsel würde ihn stören)
+      if (!g_retrying && (int32_t)(now - g_retry_at) >= 0 && WiFi.softAPgetStationNum() == 0) {
+        g_retrying = true;
+        g_retry_at = now + kApRetryWindowMs;
+        sta_begin();
+      } else if (g_retrying && (int32_t)(now - g_retry_at) >= 0) {
+        g_retrying = false;
+        WiFi.disconnect(false);
+        g_retry_at = now + g_retry_every_ms;
+      }
+    }
+    // Verbunden: AP nach kurzer Schonfrist abbauen (Setup-Seite zeigt noch die neue IP)
+    if (connected && g_ap_active && now - g_connected_at > 30000 &&
+        (WiFi.softAPgetStationNum() == 0 || now - g_connected_at > 120000))
+      stop_ap();
+  }
+
+  if (g_ap_active) dns.processNextRequest();
+  if (g_server_started) server.handleClient();
+  if (g_ota_started) ArduinoOTA.handle();
 }
 
 void net_status(Print &out) {
   out.printf(" wifi=%s", wifi_state());
+  if (g_ap_active) out.printf(" ap=%s", g_ap_ssid.c_str());
   if (g_enabled && WiFi.status() == WL_CONNECTED)
     out.printf(" ip=%s rssi=%d host=%s.local", WiFi.localIP().toString().c_str(), WiFi.RSSI(), g_host.c_str());
 }
@@ -343,6 +546,24 @@ bool net_command(const char *cmd, const char *arg, Print &out) {
       wifi_connect();
     } else if (a == "reconnect") {
       wifi_connect();
+    } else if (a.startsWith("retry")) {
+      if (a.length() > 5) {
+        long sec = a.substring(6).toInt();
+        if (sec < 20 || sec > 3600) return out.println("err wifi retry 20..3600 s"), true;
+        g_retry_every_ms = sec * 1000;
+        np.putUInt("retry", sec);
+      }
+      out.printf("ok wifi retry %lus\n", (unsigned long)(g_retry_every_ms / 1000));
+      return true;
+    } else if (a == "ap") {
+      start_ap();
+    } else if (a.startsWith("appsk ")) {
+      String pw = a.substring(6);
+      if (pw.length() < 8 || pw.length() > 63) return out.println("err wifi appsk 8..63 Zeichen"), true;
+      g_ap_psk = pw;
+      np.putString("appsk", g_ap_psk);
+      out.println("ok wifi appsk gesetzt (wirksam beim nächsten AP-Start)");
+      return true;
     } else if (a == "scan") {
       if (WiFi.getMode() == WIFI_OFF) WiFi.mode(WIFI_STA);
       int n = WiFi.scanNetworks();
@@ -351,11 +572,11 @@ bool net_command(const char *cmd, const char *arg, Print &out) {
       out.printf("ok wifi scan %d\n", n < 0 ? 0 : n);
       return true;
     } else if (a.length()) {
-      out.println("err wifi ssid <s>|psk <p>|on|off|reconnect|scan");
+      out.println("err wifi ssid <s>|psk <p>|on|off|reconnect|scan|ap|appsk <pw>|retry <s>");
       return true;
     }
-    out.printf("ok wifi enabled=%d ssid=\"%s\" psk=%s state=%s", g_enabled, g_ssid.c_str(), g_psk.length() ? "set" : "empty",
-               wifi_state());
+    out.printf("ok wifi enabled=%d ssid=\"%s\" psk=%s state=%s ap=%s", g_enabled, g_ssid.c_str(),
+               g_psk.length() ? "set" : "empty", wifi_state(), g_ap_active ? g_ap_ssid.c_str() : "off");
     if (g_enabled && WiFi.status() == WL_CONNECTED)
       out.printf(" ip=%s rssi=%d", WiFi.localIP().toString().c_str(), WiFi.RSSI());
     out.println();

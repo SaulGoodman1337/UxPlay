@@ -76,3 +76,37 @@ async function upd(){const f=$('fw').files[0];if(!f)return;$('upst').textContent
 function init(){status();macros();fill('ops','/api/ops');fill('keys','/api/keys')}
 init();poll();setInterval(status,10000);
 </script></body></html>)HTML";
+
+// Setup-Seite für den AP-/Captive-Portal-Betrieb
+static const char kSetupUi[] PROGMEM = R"HTML(<!doctype html>
+<html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CEC-Bridge Setup</title>
+<style>body{margin:0;font:15px/1.4 system-ui,sans-serif;background:#111418;color:#e6e6e6}
+main{max-width:420px;margin:0 auto;padding:20px}h1{font-size:18px}label{display:block;margin:12px 0 4px;color:#8a9099;font-size:13px}
+input,select,button{width:100%;box-sizing:border-box;padding:10px;border-radius:6px;border:1px solid #2a313a;background:#0d1014;color:#e6e6e6;font-size:15px}
+button{background:#3b82f6;border:0;margin-top:16px;cursor:pointer}small{color:#8a9099}#msg{margin-top:16px;white-space:pre-wrap}
+code{background:#0d1014;padding:2px 4px;border-radius:4px;word-break:break-all}</style></head><body><main>
+<h1>CEC-Bridge: WLAN einrichten</h1>
+<label>Netzwerk</label><select id="list" onchange="if(this.value)ssid.value=this.value"><option value="">Suche läuft…</option></select>
+<label>SSID</label><input id="ssid" autocomplete="off">
+<label>Passwort</label><input id="psk" type="password" autocomplete="off">
+<label>API-Token <small>(optional, leer = vorhandenen behalten)</small></label><input id="token" autocomplete="off">
+<label>Hostname <small>(optional, Standard tvcec)</small></label><input id="hostname" autocomplete="off">
+<button onclick="save()">Speichern und verbinden</button>
+<div id="msg"></div></main>
+<script>
+const $=id=>document.getElementById(id);
+async function scan(){try{const r=await fetch('/setup/scan');const l=await r.json();l.sort((a,b)=>b.rssi-a.rssi);
+ $('list').innerHTML='<option value="">– auswählen ('+l.length+' gefunden) –</option>'+l.map(n=>'<option>'+n.ssid.replace(/</g,'&lt;')+'</option>').join('')}
+ catch(e){$('list').innerHTML='<option value="">Scan fehlgeschlagen</option>'}}
+async function save(){const b=new URLSearchParams();for(const k of['ssid','psk','token','hostname'])b.append(k,$(k).value);
+ $('msg').textContent='Speichere…';
+ try{const r=await fetch('/setup/save',{method:'POST',body:b});const j=await r.json();
+ if(!j.ok){$('msg').textContent=j.reply;return}
+ $('msg').innerHTML='Gespeichert. API-Token (notieren!):\n<code>'+j.token+'</code>\n\nVerbinde mit '+$('ssid').value.replace(/</g,'&lt;')+' …';
+ poll(j.host)}catch(e){$('msg').textContent='Fehler: '+e}}
+async function poll(host){for(let i=0;i<20;i++){await new Promise(r=>setTimeout(r,2000));
+ try{const j=await(await fetch('/setup/state')).json();if(j.state=='connected'){$('msg').innerHTML+='\n\nVerbunden: http://'+j.ip+'/ bzw. http://'+host+'.local/\nDer Setup-AP schaltet sich gleich ab.';return}}catch(e){}}
+ $('msg').innerHTML+='\n\nKeine Verbindung. Passwort prüfen und erneut speichern.'}
+scan();
+</script></main></body></html>)HTML";
