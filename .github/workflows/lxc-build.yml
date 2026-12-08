@@ -1,0 +1,51 @@
+name: LXC-Build
+
+# Baut UxPlay und die gepatchten GStreamer-Bibliotheken für den uxplay-LXC
+# (Debian 13 trixie, amd64). Jeder Lauf lädt das Paket als Artefakt hoch.
+# Ein Tag "lxc-*" erzeugt zusätzlich ein GitHub-Release, aus dem
+# contrib/lxc/install.sh installiert.
+
+on:
+  push:
+    branches: [master]
+    tags: ['lxc-*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    container: debian:trixie
+    steps:
+      - name: Git für den Checkout
+        run: apt-get update -q && apt-get install -y -q --no-install-recommends git ca-certificates
+
+      - uses: actions/checkout@v4
+
+      - name: Bauen
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          contrib/lxc/build.sh
+
+      - name: Name des Pakets
+        id: pkg
+        run: echo "name=$(cat dist/NAME)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pkg.outputs.name }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/lxc-')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.tar.gz
+            dist/*.sha256
+          body_path: dist/RELEASE_NOTES.md
