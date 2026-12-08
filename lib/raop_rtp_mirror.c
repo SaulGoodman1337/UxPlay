@@ -267,7 +267,11 @@ raop_rtp_mirror_thread(void *arg)
                 logger_log(raop_rtp_mirror->logger, LOGGER_WARNING,
                            "raop_rtp_mirror could not set stream socket keepalive %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
             }
-            option = 60;
+            /* Watchdog fix: detect a dead video path within about 11 s instead of about
+             * 120 s. A static screen sends no video data, but the client still ACKs
+             * keepalive probes. A dead path makes recv() fail with ETIMEDOUT, the
+             * thread ends and reports mirror_video_running(false). */
+            option = 5;
             if (setsockopt(stream_fd, SOL_TCP, TCP_KEEPIDLE, CAST &option, sizeof(option)) < 0) {
                 int sock_err = SOCKET_GET_ERROR();
                 logger_log(raop_rtp_mirror->logger, LOGGER_WARNING,
@@ -275,13 +279,13 @@ raop_rtp_mirror_thread(void *arg)
             }
 /* OpenBSD does not have these options.  */
 #ifndef __OpenBSD__
-            option = 10;
+            option = 2;
             if (setsockopt(stream_fd, SOL_TCP, TCP_KEEPINTVL, CAST &option, sizeof(option)) < 0) {
                 int sock_err = SOCKET_GET_ERROR();
                 logger_log(raop_rtp_mirror->logger, LOGGER_WARNING,
                            "raop_rtp_mirror could not set stream socket keepalive interval %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
             }
-            option = 6;
+            option = 3;
             if (setsockopt(stream_fd, SOL_TCP, TCP_KEEPCNT, CAST &option, sizeof(option)) < 0) {
                 int sock_err = SOCKET_GET_ERROR();
                 logger_log(raop_rtp_mirror->logger, LOGGER_WARNING,

@@ -199,6 +199,9 @@ static guint gst_hls_position_id = 0;
 static bool preserve_connections = false;
 static guint missed_feedback_limit = MISSED_FEEDBACK_LIMIT;
 static guint missed_feedback = 0;
+/* Watchdog fix: state of the TCP video stream, set by mirror_video_running(). */
+static std::atomic<bool> mirror_stream_running{false};
+static std::atomic<gint64> mirror_stream_stopped_us{0};
 static guint video_timeout_seconds = 0;
 static std::atomic<gint64> last_video_us{0};
 static guint playbin_version = DEFAULT_PLAYBIN_VERSION;
@@ -662,19 +665,22 @@ static void dump_video_to_file(unsigned char *data, int datalen) {
 }
 
 static gboolean feedback_callback(gpointer loop) {
-    if (video_timeout_seconds && open_connections && !reset_loop) {
-        gint64 last = last_video_us.load(std::memory_order_relaxed);
-        if (last > 0 &&
-            g_get_monotonic_time() - last >=
-                (gint64)video_timeout_seconds * G_USEC_PER_SEC &&
-            last_video_us.compare_exchange_strong(
-                last, 0, std::memory_order_relaxed)) {
-            LOGI("WATCHDOG: No video data for %u seconds, resetting connection",
-                 video_timeout_seconds);
+    /* Watchdog: reset only if the TCP video stream has ended while the client is still
+     * connected. A static screen (no new frames) keeps the stream up and is ignored. */
+    if (video_timeout_seconds && open_connections && !reset_loop && !mirror_stream_running) {
+        gint64 stopped = mirror_stream_stopped_us.load(std::memory_order_relaxed);
+        gint64 now = g_get_monotonic_time();
+        if (stopped > 0 && now - stopped >= (gint64) video_timeout_seconds * G_USEC_PER_SEC &&
+            mirror_stream_stopped_us.compare_exchange_strong(stopped, 0, std::memory_order_relaxed)) {
+            gint64 last = last_video_us.load(std::memory_order_relaxed);
+            LOGI("WATCHDOG: video stream ended %u seconds ago while client still connected "
+                 "(last video data %lld s ago), resetting connection",
+                 video_timeout_seconds, last > 0 ? (long long) ((now - last) / G_USEC_PER_SEC) : -1LL);
             close_window = true;
             full_video_reset = true;
             reset_httpd = true;
             relaunch_video = true;
+            reset_loop = true;
             g_main_loop_quit((GMainLoop *) loop);
             return TRUE;
         }
@@ -2927,14 +2933,16 @@ extern "C" void video_process (void *cls, raop_ntp_t *ntp, video_decode_struct *
     }
 }
 
-#ifdef DBUS
 extern "C" void mirror_video_running  (void *cls, bool is_running) {
-    if (scrsv != 1) {
-        return;
+    /* Watchdog fix: always track the video stream, not only for the D-Bus screensaver. */
+    mirror_stream_running = is_running;
+    mirror_stream_stopped_us = is_running ? 0 : g_get_monotonic_time();
+#ifdef DBUS
+    if (scrsv == 1) {
+        dbus_screensaver_inhibiter(is_running);
     }
-    dbus_screensaver_inhibiter(is_running);
-}
 #endif
+}
 
 extern "C" void video_pause (void *cls) {
     if (use_video) {
@@ -3295,9 +3303,7 @@ static int start_raop_server (unsigned short display[5], unsigned short tcp[3], 
     raop_cbs.video_reset = video_reset;
     raop_cbs.video_set_codec_and_size = video_set_codec_and_size;
     raop_cbs.get_custom_profile = get_custom_profile;
-#ifdef DBUS
     raop_cbs.mirror_video_running = mirror_video_running;
-#endif
     raop_cbs.on_video_play = on_video_play;
     raop_cbs.on_video_scrub = on_video_scrub;
     raop_cbs.on_video_rate = on_video_rate;
