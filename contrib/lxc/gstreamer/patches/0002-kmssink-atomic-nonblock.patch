@@ -1,0 +1,279 @@
+From: SaulGoodman1337 <4953452+SaulGoodman1337@users.noreply.github.com>
+Subject: [PATCH 2/2] kmssink: Overlay-Plane per Atomic Commit (NONBLOCK) statt drmModeSetPlane
+
+Gilt für gst-plugins-bad 1.26.2 (sys/kms, libgstkms.so).
+
+Diagnose: drmModeSetPlane() blockierte bis zum VBlank, Median 13,857 ms
+(strace, 463 Aufrufe), trotz skip-vsync=true. skip-vsync verhindert nur das
+zusätzliche Warten in GStreamer, nicht die blockierende DRM-Operation.
+
+Änderung:
+- gstkmssink.h: atomic_fence (Out-Fence-FD, -1 = keiner), atomic_state
+  (0 = uninitialisiert, -1 = Fallback, 1 = aktiv), atomic_props[11]
+  (Property-IDs) und atomic_previous (Referenz auf das noch angezeigte Bild).
+- kms_wait_pending(): wartet per poll() (1000 ms, EINTR wird wiederholt) auf
+  den Out-Fence des vorigen Commits und gibt danach das vorige Bild frei.
+  Höchstens ein Commit ist ausstehend. Ein DMA-BUF geht erst nach Ende des
+  Scanouts zurück in den Pool.
+- kms_find_prop(): ermittelt Property-IDs über den Namen.
+- kms_atomic_present(): setzt beim ersten Aufruf DRM_CLIENT_CAP_ATOMIC,
+  ermittelt zehn Plane-Properties (FB_ID, CRTC_ID, CRTC_X/Y/W/H,
+  SRC_X/Y/W/H in Q16) und OUT_FENCE_PTR der CRTC, und schickt jedes Bild als
+  drmModeAtomicCommit(DRM_MODE_ATOMIC_NONBLOCK). Bei Fehler: atomic_state
+  -1, Log "ATOMIC: falling back to SetPlane", weiter mit dem bisherigen Pfad.
+- show_frame(): vor dem Commit kms_wait_pending(); Atomic nur bei echtem
+  Bild, skip-vsync und vorhandenem last_buffer, sonst Legacy-SetPlane. Erste
+  Ausgabe, Expose/Redraw und Modesetting bleiben im Legacy-Pfad.
+- stop()/drain(): vor dem Freigeben kms_wait_pending().
+
+Bewusst kein DRM_MODE_PAGE_FLIP_ASYNC: Die Overlay-Plane 38 meldet kein
+IN_FORMATS_ASYNC. NONBLOCK bleibt VBlank-synchron, blockiert aber den
+Streaming-Thread nicht.
+
+Messung: Commit 0,102 ms Median (vorher 13,857 ms SetPlane), Fence-Wartezeit
+1,727 ms Median / 7,879 ms P95, Pipeline 2,79 ms Median / 3,26 ms P95,
+58,45 Ausgaben/s bei 58,40 Eingangsbildern/s, 0 Fallbacks, 0 Kopien.
+
+Experimentell: Fence-Timeout, fehlender Fence (derzeit g_error), gleichzeitiges
+Drain/Expose/Stop und Wiederverwendung nach Zustandswechsel sind nicht
+gehärtet.
+
+--- a/sys/kms/gstkmssink.c
++++ b/sys/kms/gstkmssink.c
+@@ -1,3 +1,6 @@
++#include <poll.h>
++#include <unistd.h>
++#include <errno.h>
+ /* GStreamer
+  *
+  * Copyright (C) 2016 Igalia
+@@ -1409,6 +1412,151 @@
+   }
+ }
+ 
++
++static gboolean
++kms_wait_pending (GstKMSSink *self)
++{
++  if (self->atomic_fence >= 0) {
++    struct pollfd p = { self->atomic_fence, POLLIN, 0 };
++    int r;
++
++    do {
++      r = poll (&p, 1, 1000);
++    } while (r < 0 && errno == EINTR);
++
++    if (r <= 0 || !(p.revents & POLLIN)) {
++      GST_ERROR_OBJECT (self, "ATOMIC: completion fence failed");
++      return FALSE;
++    }
++
++    close (self->atomic_fence);
++    self->atomic_fence = -1;
++  }
++
++  gst_buffer_replace (&self->atomic_previous, NULL);
++  return TRUE;
++}
++
++static guint32
++kms_find_prop (GstKMSSink *self, guint32 object,
++    guint32 type, const char *name)
++{
++  drmModeObjectPropertiesPtr props;
++  guint32 id = 0;
++
++  props = drmModeObjectGetProperties (self->fd, object, type);
++  if (!props)
++    return 0;
++
++  for (guint i = 0; i < props->count_props; i++) {
++    drmModePropertyPtr prop =
++        drmModeGetProperty (self->fd, props->props[i]);
++
++    if (prop) {
++      if (!strcmp (prop->name, name))
++        id = prop->prop_id;
++      drmModeFreeProperty (prop);
++      if (id)
++        break;
++    }
++  }
++
++  drmModeFreeObjectProperties (props);
++  return id;
++}
++
++static gint
++kms_atomic_present (GstKMSSink *self, guint32 fb,
++    GstVideoRectangle *dst, GstVideoRectangle *src)
++{
++  static const char *names[] = {
++    "FB_ID", "CRTC_ID", "CRTC_X", "CRTC_Y",
++    "CRTC_W", "CRTC_H", "SRC_X", "SRC_Y",
++    "SRC_W", "SRC_H"
++  };
++
++  drmModeAtomicReqPtr req;
++  gint fence = -1;
++  gint ret = -1;
++
++  if (self->atomic_state < 0)
++    return -1;
++
++  if (self->atomic_state == 0) {
++    self->atomic_state = -1;
++
++    if (drmSetClientCap (self->fd, DRM_CLIENT_CAP_ATOMIC, 1))
++      return -1;
++
++    for (guint i = 0; i < 10; i++) {
++      self->atomic_props[i] = kms_find_prop (
++          self, self->plane_id, DRM_MODE_OBJECT_PLANE, names[i]);
++
++      if (!self->atomic_props[i])
++        return -1;
++    }
++
++    self->atomic_props[10] = kms_find_prop (
++        self, self->crtc_id, DRM_MODE_OBJECT_CRTC, "OUT_FENCE_PTR");
++
++    if (!self->atomic_props[10])
++      return -1;
++
++    self->atomic_state = 1;
++    GST_WARNING_OBJECT (self, "ATOMIC: NONBLOCK enabled");
++  }
++
++  guint64 values[] = {
++    fb, self->crtc_id,
++    dst->x, dst->y, dst->w, dst->h,
++    (guint64)src->x << 16,
++    (guint64)src->y << 16,
++    (guint64)src->w << 16,
++    (guint64)src->h << 16
++  };
++
++  req = drmModeAtomicAlloc ();
++  if (!req)
++    return -1;
++
++  for (guint i = 0; i < 10; i++) {
++    if (drmModeAtomicAddProperty (req, self->plane_id,
++            self->atomic_props[i], values[i]) < 0)
++      goto done;
++  }
++
++  if (drmModeAtomicAddProperty (req, self->crtc_id,
++          self->atomic_props[10], (guint64)(guintptr)&fence) < 0)
++    goto done;
++
++  ret = drmModeAtomicCommit (
++      self->fd, req, DRM_MODE_ATOMIC_NONBLOCK, NULL);
++
++  if (ret == 0) {
++    if (fence < 0)
++      g_error ("ATOMIC: missing completion fence");
++
++    self->atomic_fence = fence;
++
++    gst_buffer_replace (&self->atomic_previous, self->last_buffer);
++
++    GST_TRACE_OBJECT (self, "ATOMIC: submitted fb %u", fb);
++  }
++
++done:
++  drmModeAtomicFree (req);
++
++  if (ret) {
++    if (fence >= 0)
++      close (fence);
++
++    GST_WARNING_OBJECT (self, "ATOMIC: falling back to SetPlane");
++    self->atomic_state = -1;
++  }
++
++  return ret;
++}
++
+ static gboolean
+ gst_kms_sink_stop (GstBaseSink * bsink)
+ {
+@@ -1417,6 +1565,10 @@
+ 
+   self = GST_KMS_SINK (bsink);
+ 
++  if (!kms_wait_pending (self))
++    return FALSE;
++  self->atomic_state = 0;
++
+   if (self->allocator)
+     gst_kms_allocator_clear_cache (self->allocator);
+ 
+@@ -2146,6 +2298,8 @@
+     video_height = src.h = self->last_height;
+   }
+ 
++  gboolean atomic_frame = (buf != NULL);
++
+   /* Make sure buf is not used accidentally */
+   buf = NULL;
+ 
+@@ -2158,6 +2312,11 @@
+   GST_TRACE_OBJECT (self, "displaying fb %d", fb_id);
+ 
+   GST_OBJECT_LOCK (self);
++  if (!kms_wait_pending (self)) {
++    GST_OBJECT_UNLOCK (self);
++    goto bail;
++  }
++
+   if (self->modesetting_enabled) {
+     self->buffer_id = fb_id;
+     goto sync_frame;
+@@ -2218,7 +2377,13 @@
+       "drmModeSetPlane at (%i,%i) %ix%i sourcing at (%i,%i) %ix%i",
+       result.x, result.y, result.w, result.h, src.x, src.y, src.w, src.h);
+ 
+-  ret = drmModeSetPlane (self->fd, self->plane_id, self->crtc_id, fb_id, 0,
++  ret = -1;
++
++  if (atomic_frame && self->skip_vsync && self->last_buffer)
++    ret = kms_atomic_present (self, fb_id, &result, &src);
++
++  if (ret)
++    ret = drmModeSetPlane (self->fd, self->plane_id, self->crtc_id, fb_id, 0,
+       result.x, result.y, result.w, result.h,
+       /* source/cropping coordinates are given in Q16 */
+       src.x << 16, src.y << 16, src.w << 16, src.h << 16);
+@@ -2284,6 +2449,9 @@
+ {
+   GstParentBufferMeta *parent_meta;
+ 
++  if (!kms_wait_pending (self))
++    return;
++
+   if (!self->last_buffer)
+     return;
+ 
+@@ -2530,6 +2698,7 @@
+   gst_video_info_init (&sink->vinfo);
+   gst_video_info_dma_drm_init (&sink->vinfo_drm);
+   sink->skip_vsync = FALSE;
++  sink->atomic_fence = -1;
+ 
+   sink->no_infoframe = FALSE;
+   sink->has_hdr_info = FALSE;
+--- a/sys/kms/gstkmssink.h
++++ b/sys/kms/gstkmssink.h
+@@ -98,6 +98,10 @@
+ 
+   gboolean is_internal_fd;
+   gboolean skip_vsync;
++  gint atomic_fence;
++  gint atomic_state;
++  guint32 atomic_props[11];
++  GstBuffer *atomic_previous;
+ 
+   /* HDR mastering related structure */
+   gboolean no_infoframe;
