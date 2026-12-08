@@ -1,0 +1,31 @@
+From: SaulGoodman1337 <4953452+SaulGoodman1337@users.noreply.github.com>
+Subject: [PATCH 1/2] codecs: h264 DPB ohne unnötige Frame-Verzögerung im Low-Latency-Modus
+
+Gilt für gst-plugins-bad 1.26.2 (libgstcodecs, verwendet von vah264dec).
+
+Diagnose: vah264dec meldete "Live source, will run on low-latency mode",
+dpb size 4, max_reorder_frames 0, frames-delay 0, aber "reorder count: 1".
+Bei Verarbeitung von POC 36 wurde POC 34 ausgegeben, bei 38 dann 36: Jedes
+Bild wurde bis zur Dekodierung des nächsten gehalten, rund 17 ms bei 60 fps.
+
+Änderung in gst_h264_dpb_needs_bump(), Low-Latency-Zweig, nach der Prüfung
+auf Interlacing (die weiter auf den normalen Pfad springt): Ohne einzufügendes
+Bild (!to_insert) und ohne Umsortierung (max_num_reorder_frames == 0) wird
+sofort ausgegeben. Referenzbilder bleiben für die weitere Dekodierung im DPB.
+
+Messung (GStreamer-Tracer): H.264-Decoder Median 17,67 ms -> 0,53 ms.
+Experimentell: keine allgemeine H.264-Konformitätsprüfung für andere Streams.
+
+--- a/gst-libs/gst/codecs/gsth264picture.c
++++ b/gst-libs/gst/codecs/gsth264picture.c
+@@ -722,6 +722,10 @@
+     if (gst_h264_dpb_get_interlaced (dpb))
+       goto normal_bump;
+ 
++    /* Immediate output for progressive streams without reordering. */
++    if (!to_insert && dpb->max_num_reorder_frames == 0)
++      return TRUE;
++
+     /* Equal to normal bump. */
+     if (!gst_h264_dpb_has_empty_frame_buffer (dpb))
+       goto normal_bump;
