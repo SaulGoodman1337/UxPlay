@@ -633,7 +633,7 @@ static void cmd_help(Print &out) {
       "#  play <name> [as-me]         Makro abspielen (as-me: Initiator = eigene Adresse)\n"
       "#  ops | keys | log [n]        Opcodes / Tasten / letzte Meldungen\n"
       "#  pa [a.b.c.d] | name [text] | vendor [hex6] | poll | echo 0|1\n"
-      "#  wifi [ssid <s>|psk <p>|on|off|reconnect] | token [new] | hostname [h]\n"
+      "#  wifi [ssid <s>|psk <p>|on|off|reconnect] | hostname [h]\n"
       "#  pwrbtn [ms] | status | version | reboot\n");
   out.println("ok help");
 }
@@ -1198,7 +1198,7 @@ void setup() {
   g_fs_ok = LittleFS.begin(true);  // formatiert beim ersten Start
 
   // Recovery ohne USB: 3x Strom aus/an, jeweils innerhalb von 10 s nach dem Start
-  // -> Setup-AP mit Token-Anzeige. Der Zähler wird nach 10 s Laufzeit gelöscht.
+  // -> Setup-AP erzwingen (z. B. für neues WLAN). Der Zähler wird nach 10 s Laufzeit gelöscht.
   uint8_t boots = prefs.getUChar("bootcnt", 0) + 1;
   prefs.putUChar("bootcnt", boots >= 3 ? 0 : boots);
   bool recovery = boots >= 3;

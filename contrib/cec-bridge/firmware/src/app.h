@@ -18,7 +18,7 @@ void app_pump();
 // Netzwerk (WLAN, OTA, Web)
 void net_begin();
 void net_loop();
-// Behandelt wifi/token/hostname/net-Befehle; false = nicht zuständig.
+// Behandelt wifi/hostname/net-Befehle; false = nicht zuständig.
 bool net_command(const char *cmd, const char *arg, Print &out);
 void net_status(Print &out);
 // Setup-AP für `ms` erzwingen (Recovery), auch wenn das WLAN verbunden ist

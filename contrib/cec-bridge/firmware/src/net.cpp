@@ -1,17 +1,13 @@
 // WLAN, OTA-Update und Web-/REST-Schnittstelle der CEC-Bridge.
 //
-// Sicherheit: Jede /api/-Anfrage braucht den Header
-//   Authorization: Bearer <token>
-// Der Token wird beim ersten Start zufällig erzeugt (Befehl "token" über USB
-// zeigt ihn). Header statt Cookie/Basic-Auth: eine fremde Webseite im Browser
-// kann so keine Befehle auslösen (kein CSRF). HTTP ist unverschlüsselt, also nur
-// im eigenen LAN betreiben. Derselbe Token ist das ArduinoOTA-Passwort.
+// Keine Authentifizierung: API, Web-UI, Web-Update und ArduinoOTA sind für jeden
+// im LAN offen. Gedacht für ein privates Netz; wer mehr braucht, setzt die Bridge
+// in ein eigenes VLAN.
 //
 // Ohne WLAN-Konfiguration, oder wenn die Verbindung länger ausfällt, spannt die
 // Bridge einen eigenen AP "tvcec-setup-XXXX" auf (WPA2, Passwort per "wifi appsk",
 // Standard "tvcec-setup"). Ein DNS-Catch-all leitet jeden Hostnamen auf
-// 192.168.4.1 um (Captive Portal), dort liegt das Formular /setup. Nur über den
-// AP ist /setup ohne Token erreichbar.
+// 192.168.4.1 um (Captive Portal), dort liegt das Formular /setup.
 
 #include <Arduino.h>
 #include <ArduinoOTA.h>
@@ -21,7 +17,6 @@
 #include <Update.h>
 #include <WebServer.h>
 #include <WiFi.h>
-#include <esp_random.h>
 
 #include "app.h"
 #include "web_ui.h"
@@ -30,11 +25,10 @@ namespace {
 
 Preferences np;
 WebServer server(80);
-String g_ssid, g_psk, g_token, g_host;
+String g_ssid, g_psk, g_host;
 bool g_enabled = false;
 bool g_was_connected = false;
 bool g_ota_started = false;
-bool g_upload_auth = false;
 bool g_upload_ok = false;
 bool g_server_started = false;
 
@@ -157,33 +151,10 @@ String run_json(const String &cmd, int &http_code) {
   return json;
 }
 
-bool authed() {
-  if (!g_token.length()) return false;
-  String h = server.header("Authorization");
-  String want = "Bearer " + g_token;
-  if (h.length() != want.length()) return false;
-  uint8_t diff = 0;  // konstante Laufzeit
-  for (size_t i = 0; i < h.length(); ++i) diff |= h[i] ^ want[i];
-  return diff == 0;
-}
-
-bool require_auth() {
-  if (authed()) return true;
-  server.send(401, "application/json", "{\"ok\":false,\"reply\":\"err unauthorized\"}");
-  return false;
-}
-
 void send_cmd(const String &cmd) {
-  if (!require_auth()) return;
   int code;
   String j = run_json(cmd, code);
   server.send(code, "application/json", j);
-}
-
-String new_token() {
-  char t[33];
-  for (int i = 0; i < 16; ++i) snprintf(t + 2 * i, 3, "%02x", (unsigned)(esp_random() & 0xFF));
-  return String(t);
 }
 
 // Sockets (WebServer) erst öffnen, wenn WiFi.mode() den TCP/IP-Stack gestartet
@@ -268,7 +239,6 @@ bool captive_redirect() {
 
 void ota_begin() {
   ArduinoOTA.setHostname(g_host.c_str());
-  ArduinoOTA.setPassword(g_token.c_str());
   ArduinoOTA.setRebootOnSuccess(true);
   ArduinoOTA.onStart([]() { emit("ev ota start %s", ArduinoOTA.getCommand() == U_FLASH ? "firmware" : "filesystem"); });
   ArduinoOTA.onEnd([]() { emit("ev ota done"); });
@@ -291,8 +261,6 @@ const char *wifi_state() {
 }
 
 void setup_routes() {
-  static const char *hdrs[] = {"Authorization"};
-  server.collectHeaders(hdrs, 1);
 
   server.on("/", HTTP_GET, []() {
     if (captive_redirect()) return;
@@ -303,13 +271,11 @@ void setup_routes() {
     server.send_P(200, "text/html; charset=utf-8", kWebUi);
   });
 
-  // ---- WLAN-Setup (ohne Token nur über den eigenen AP) ----
+  // ---- WLAN-Setup ----
   server.on("/setup", HTTP_GET, []() {
-    if (!from_ap() && !require_auth()) return;
     server.send_P(200, "text/html; charset=utf-8", kSetupUi);
   });
   server.on("/setup/scan", HTTP_GET, []() {
-    if (!from_ap() && !require_auth()) return;
     int n = WiFi.scanNetworks();  // ~2 s; AP-Clients merken davon kaum etwas
     String j = "[";
     for (int i = 0; i < n; ++i) {
@@ -323,54 +289,38 @@ void setup_routes() {
     server.send(200, "application/json", j);
   });
   server.on("/setup/save", HTTP_POST, []() {
-    if (!from_ap() && !require_auth()) return;
-    String ssid = server.arg("ssid"), psk = server.arg("psk"), tok = server.arg("token"), host = server.arg("hostname");
+    String ssid = server.arg("ssid"), psk = server.arg("psk"), host = server.arg("hostname");
     ssid.trim();
-    tok.trim();
     host.trim();
     if (!ssid.length() || ssid.length() > 32 || psk.length() > 64 || (psk.length() && psk.length() < 8))
       return server.send(400, "application/json", "{\"ok\":false,\"reply\":\"err ssid/psk ungültig (PSK 8..64 Zeichen oder leer)\"}");
-    if (tok.length() && tok.length() < 8)
-      return server.send(400, "application/json", "{\"ok\":false,\"reply\":\"err token min. 8 Zeichen\"}");
     g_ssid = ssid;
     g_psk = psk;
     g_enabled = true;
     np.putString("ssid", g_ssid);
     np.putString("psk", g_psk);
     np.putBool("en", true);
-    if (tok.length()) {
-      g_token = tok;
-      np.putString("token", g_token);
-    }
     if (host.length()) {
       g_host = host;
       np.putString("host", g_host);
     }
     // Antwort zuerst ausliefern, dann verbinden (AP bleibt dabei an)
-    String j = "{\"ok\":true,\"reply\":\"ok saved\",\"token\":\"";
-    json_escape(j, g_token);
-    j += "\",\"host\":\"";
+    String j = "{\"ok\":true,\"reply\":\"ok saved\",\"host\":\"";
     json_escape(j, g_host);
     j += "\"}";
     server.send(200, "application/json", j);
-    // Nicht sofort verbinden: Beim STA-Connect wechselt der AP auf den Kanal des Heimnetzes,
-    // der Client fliegt raus und das Captive-Portal-Fenster schließt sich, bevor der Token
-    // gelesen wurde. Verbunden wird erst nach /setup/connect (Knopf "Token notiert").
+    // Verbunden wird über /setup/connect (die Seite ruft es direkt danach auf)
     emit("ev wifi setup saved ssid=%s", g_ssid.c_str());
   });
   server.on("/setup/connect", HTTP_POST, []() {
-    if (!from_ap() && !require_auth()) return;
     if (!g_ssid.length()) return server.send(400, "application/json", "{\"ok\":false,\"reply\":\"err keine SSID\"}");
     server.send(200, "application/json", "{\"ok\":true,\"reply\":\"ok connecting\"}");
     g_pending_connect_at = millis() + 1500;
     emit("ev wifi setup connect ssid=%s", g_ssid.c_str());
   });
-  // Aktuelle Zugangsdaten für die Setup-Seite: nur über den eigenen AP (oder mit Token)
+  // Aktueller Stand für die Setup-Seite
   server.on("/setup/info", HTTP_GET, []() {
-    if (!from_ap() && !require_auth()) return;
-    String j = "{\"token\":\"";
-    json_escape(j, g_token);
-    j += "\",\"ssid\":\"";
+    String j = "{\"ssid\":\"";
     json_escape(j, g_ssid);
     j += "\",\"host\":\"";
     json_escape(j, g_host);
@@ -378,7 +328,6 @@ void setup_routes() {
     server.send(200, "application/json", j);
   });
   server.on("/setup/state", HTTP_GET, []() {
-    if (!from_ap() && !require_auth()) return;
     String j = String("{\"state\":\"") + wifi_state() + "\",\"ip\":\"" +
                (WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : String("")) + "\"}";
     server.send(200, "application/json", j);
@@ -388,7 +337,6 @@ void setup_routes() {
     String c = server.hasArg("cmd") ? server.arg("cmd") : server.arg("plain");
     c.trim();
     if (!c.length()) {
-      if (!require_auth()) return;
       return server.send(400, "application/json", "{\"ok\":false,\"reply\":\"err empty\"}");
     }
     send_cmd(c);
@@ -418,7 +366,6 @@ void setup_routes() {
     send_cmd("learn " + server.arg("name") + " " + (server.hasArg("sec") ? server.arg("sec") : String("10")));
   });
   server.on("/api/log", HTTP_GET, []() {
-    if (!require_auth()) return;
     String j;
     app_log_json(server.hasArg("since") ? strtoul(server.arg("since").c_str(), nullptr, 10) : 0, j);
     server.send(200, "application/json", j);
@@ -428,7 +375,6 @@ void setup_routes() {
   server.on(
       "/api/update", HTTP_POST,
       []() {
-        if (!g_upload_auth) return (void)server.send(401, "application/json", "{\"ok\":false,\"reply\":\"err unauthorized\"}");
         if (g_upload_ok) {
           server.send(200, "application/json", "{\"ok\":true,\"reply\":\"ok update rebooting\"}");
           emit("ev ota done web");
@@ -441,16 +387,14 @@ void setup_routes() {
       []() {
         HTTPUpload &up = server.upload();
         if (up.status == UPLOAD_FILE_START) {
-          g_upload_auth = authed();
           g_upload_ok = false;
-          if (!g_upload_auth) return;
           emit("ev ota start web %s", up.filename.c_str());
           Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH);
         } else if (up.status == UPLOAD_FILE_WRITE) {
-          if (g_upload_auth && Update.isRunning()) Update.write(up.buf, up.currentSize);
+          if (Update.isRunning()) Update.write(up.buf, up.currentSize);
           app_pump();
         } else if (up.status == UPLOAD_FILE_END) {
-          if (g_upload_auth) g_upload_ok = Update.end(true);
+          g_upload_ok = Update.end(true);
         } else if (up.status == UPLOAD_FILE_ABORTED) {
           if (Update.isRunning()) Update.abort();
         }
@@ -476,7 +420,6 @@ void net_begin() {
   g_psk = np.getString("psk", "");
   g_enabled = np.getBool("en", true);
   g_host = np.getString("host", "tvcec");
-  g_token = np.getString("token", "");
   g_ap_psk = np.getString("appsk", "tvcec-setup");
   g_retry_every_ms = np.getUInt("retry", 60) * 1000;
   uint8_t mac[6];
@@ -484,10 +427,7 @@ void net_begin() {
   char apn[24];
   snprintf(apn, sizeof(apn), "tvcec-setup-%02X%02X", mac[4], mac[5]);
   g_ap_ssid = apn;
-  if (g_token.length() < 8) {
-    g_token = new_token();
-    np.putString("token", g_token);
-  }
+  np.remove("token");  // Altlast aus Versionen mit Token
   setup_routes();  // server.begin() erst nach der ersten WLAN-Verbindung
   wifi_connect();
 }
@@ -611,17 +551,6 @@ bool net_command(const char *cmd, const char *arg, Print &out) {
     if (g_enabled && WiFi.status() == WL_CONNECTED)
       out.printf(" ip=%s rssi=%d", WiFi.localIP().toString().c_str(), WiFi.RSSI());
     out.println();
-    return true;
-  }
-  if (!strcmp(cmd, "token")) {
-    if (a == "new" || a.startsWith("set ")) {
-      String t = a == "new" ? new_token() : a.substring(4);
-      if (t.length() < 8) return out.println("err token min-8-chars"), true;
-      g_token = t;
-      np.putString("token", g_token);
-      if (g_ota_started) ArduinoOTA.setPassword(g_token.c_str());  // greift bei der nächsten OTA-Sitzung
-    }
-    out.printf("ok token %s\n", g_token.c_str());
     return true;
   }
   if (!strcmp(cmd, "hostname")) {

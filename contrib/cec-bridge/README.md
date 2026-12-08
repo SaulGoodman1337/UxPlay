@@ -111,7 +111,7 @@ in einem Container mit durchgereichtem `/dev/ttyACM0`.
 Konfiguration: `CEC_GPIO` (Standard 5), `PWRBTN_GPIO` (Standard −1 = aus) und
 `CEC_INTERNAL_PULLUP` (Standard 1) in `platformio.ini`.
 
-### WLAN, Token, OTA
+### WLAN und OTA
 
 **Ersteinrichtung ohne USB (Setup-AP):** Ohne gespeichertes WLAN spannt die Bridge den AP
 `tvcec-setup-XXXX` auf (XXXX = Ende der MAC). Er ist mit WPA2 geschützt, das Passwort ist
@@ -119,9 +119,9 @@ Konfiguration: `CEC_GPIO` (Standard 5), `PWRBTN_GPIO` (Standard −1 = aus) und
 Captive Portal die Seite `http://192.168.4.1/setup`. Ein DNS-Catch-all leitet jeden Hostnamen
 dorthin um, die Captive-Erkennung von iOS, macOS und Android springt also von selbst an. Auf
 der Seite gibt es eine Liste der gefundenen Netze, dazu Felder für SSID, Passwort und optional
-Token und Hostname. Oben steht immer der aktuelle API-Token. „Speichern“ zeigt ihn noch einmal, verbunden wird erst nach „Token notiert, jetzt verbinden“, weil der AP beim Verbinden den Kanal wechselt und das Captive-Portal-Fenster dabei zugeht. Steht die
-Verbindung, geht der AP nach 30 s aus. `/setup` ist ohne Token nur über den eigenen AP
-erreichbar, aus dem LAN braucht es den Token.
+den Hostnamen. Nach dem Speichern verbindet sie sich. Dabei wechselt der AP auf den Kanal des
+Heimnetzes, das Captive-Portal-Fenster schließt sich deshalb meist von selbst. Steht die
+Verbindung, geht der AP nach 30 s aus. `/setup` ist auch aus dem LAN erreichbar.
 
 **Fallback:** Ist ein WLAN gespeichert, aber nicht erreichbar, geht der AP ebenfalls an: beim
 Start nach 45 s, bei Verbindungsverlust nach 2 min. Solange der AP läuft, versucht die Bridge
@@ -130,18 +130,14 @@ alle 60 s für 20 s, das bekannte Netz zu erreichen (AP+STA). Das Intervall stel
 Setup-AP, setzen die Versuche aus, weil der Kanalwechsel beim Verbinden diesen Client trennen
 würde. `wifi ap` erzwingt den AP sofort, `wifi off` schaltet WLAN und AP ganz ab.
 
-**Token vergessen, kein USB (Recovery):** Der Setup-AP lässt sich für 10 min erzwingen, auch
-wenn das WLAN steht:
+**Setup-AP erzwingen (ohne USB):** Für 10 min, auch wenn das WLAN steht, etwa um auf ein
+anderes Netz umzuziehen:
 
 - 3× kurz hintereinander Strom weg und wieder an (jeder Boot unter 10 s Laufzeit; nach 10 s
   Laufzeit wird der Zähler gelöscht), oder
-- GPIO0 (Taste „0“/BOOT am S2 mini) im laufenden Betrieb 3 s gegen GND halten, oder
-- `wifi ap` per USB bzw. API.
-
-Dann mit `tvcec-setup-XXXX` verbinden und `http://192.168.4.1/setup` öffnen. Oben steht der
-aktuelle API-Token, das WLAN und die Adresse der Web-UI. Ein neuer Token lässt sich dort
-gleich mitsetzen. Der Weg ist nur über den eigenen, WPA2-geschützten AP offen, aus dem LAN
-nicht. Wer physischen Zugriff hat, bekommt den Token, das ist hier gewollt.
+- GPIO0 (BOOT-Taste am S2 mini) im laufenden Betrieb 3 s gegen GND halten (nicht beim Reset,
+  sonst startet der ROM-Bootloader), oder
+- `wifi ap` per USB bzw. `curl -X POST --data 'wifi ap' http://tvcec.local/api/cmd`.
 
 Per USB geht es weiterhin so:
 
@@ -149,25 +145,23 @@ Per USB geht es weiterhin so:
 tvctl wifi ssid MeinWLAN
 tvctl wifi psk 'geheim'
 tvctl wifi                        # Status, IP
-tvctl token                       # API-/OTA-Token anzeigen (beim ersten Start zufällig erzeugt)
-tvctl token new                   # neuen Token erzeugen
 tvctl hostname tvcec              # mDNS-Name, Standard tvcec(.local)
 ```
 
 Danach gibt es drei Wege für Updates:
 
-- **ArduinoOTA:** `PLATFORMIO_UPLOAD_FLAGS="--auth=<token>" pio run -e ota -t upload`
+- **ArduinoOTA:** `pio run -e ota -t upload`
 - **Browser:** auf `http://tvcec.local/` unter „Firmware-Update“ die Datei `.pio/build/usb/firmware.bin` hochladen
-- **curl:** `curl -H "Authorization: Bearer $T" -F firmware=@.pio/build/usb/firmware.bin http://tvcec.local/api/update`
+- **curl:** `curl -F firmware=@.pio/build/usb/firmware.bin http://tvcec.local/api/update`
 
 Das Partitionsschema hat zwei App-Slots à 1,25 MB (Firmware ca. 1 MB). Bricht ein Update ab,
 bootet der alte Slot.
 
-**Sicherheit:** Alle `/api/`-Aufrufe verlangen `Authorization: Bearer <token>`. Weil das ein
-Header ist und kein Cookie und keine Basic-Auth, kann eine fremde Webseite im Browser keine
-Befehle auslösen (kein CSRF). Die Seite `/` selbst enthält keine Geheimnisse, den Token hält der
-Browser im localStorage. HTTP ist unverschlüsselt, also nur im eigenen LAN oder VLAN betreiben.
-Der Token ist zugleich das ArduinoOTA-Passwort. `tvctl wifi off` schaltet das WLAN komplett ab.
+**Sicherheit:** Es gibt keine Authentifizierung. Jeder im LAN kann über die API den TV
+steuern, die Konfiguration ändern und per Web-Update oder ArduinoOTA neue Firmware flashen.
+Eine fremde Webseite im Browser kann außerdem per `fetch` (Simple Request, no-cors) Befehle an
+`http://tvcec.local/api/...` absetzen, auch wenn sie die Antwort nicht lesen darf. Für ein
+privates Netz ist das so gewollt. Wer mehr braucht, setzt die Bridge in ein eigenes VLAN. `tvctl wifi off` schaltet das WLAN komplett ab.
 
 ### Textprotokoll (USB und `POST /api/cmd`)
 
@@ -197,7 +191,7 @@ genau einer Zeile `ok …` oder `err …`. Asynchron kommen `rx …` (empfangene
 | `pa [a.b.c.d]` | Physical Address (setzt tvcecd automatisch aus der EDID) |
 | `name [text]` / `vendor [hex6]` | OSD-Name (max. 14 Zeichen) / eigene Vendor-ID |
 | `poll` / `echo 0\|1` | logische Adresse neu belegen / eigene Frames ausgeben |
-| `wifi …` / `token …` / `hostname …` | Netzwerk, siehe oben |
+| `wifi …` / `hostname …` | Netzwerk, siehe oben |
 | `pwrbtn [ms]` | NUC-Power-Taster (nur mit `PWRBTN_GPIO`) |
 | `status` / `version` / `reboot` | Zustand inkl. Bus-Statistik und WLAN |
 
@@ -211,15 +205,15 @@ Alle Endpunkte liefern JSON: `{"ok":…, "reply":"ok …", "data":{key:value…}
 `power`, `cec-version`, `vendor-id`, `osd-name`, `menu-language`, `physical-address`.
 
 ```bash
-T=<token>; H="Authorization: Bearer $T"; B=http://tvcec.local
-curl -H "$H" -X POST $B/api/on
-curl -H "$H" -X POST $B/api/standby
-curl -H "$H" $B/api/power
-curl -H "$H" $B/api/tvinfo | jq .data
-curl -H "$H" -X POST "$B/api/key?name=vol-up"
-curl -H "$H" -X POST --data 'send give-osd-name 0' $B/api/cmd
-curl -H "$H" -X POST --data 'tx 40:44:41' $B/api/cmd
-curl -H "$H" "$B/api/log?since=0"            # Ereignisse; "next" als since für den nächsten Abruf
+B=http://tvcec.local
+curl -X POST $B/api/on
+curl -X POST $B/api/standby
+curl $B/api/power
+curl $B/api/tvinfo | jq .data
+curl -X POST "$B/api/key?name=vol-up"
+curl -X POST --data 'send give-osd-name 0' $B/api/cmd
+curl -X POST --data 'tx 40:44:41' $B/api/cmd
+curl "$B/api/log?since=0"            # Ereignisse; "next" als since für den nächsten Abruf
 ```
 
 | Pfad | Befehl |
@@ -232,7 +226,7 @@ curl -H "$H" "$B/api/log?since=0"            # Ereignisse; "next" als since für
 | `/api/log?since=N` | Ereignis-Ringpuffer |
 | `/api/update` | Firmware-Upload (multipart, Feld `firmware`) |
 
-HTTP-Status: 200 bei `ok`, 400 bei Syntaxfehlern, 401 ohne gültigen Token, 502 bei einem
+HTTP-Status: 200 bei `ok`, 400 bei Syntaxfehlern, 502 bei einem
 CEC-Fehler (NACK, keine Antwort).
 
 ### Was kann der TV? (probe, learn)
