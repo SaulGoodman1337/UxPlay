@@ -2758,6 +2758,14 @@ extern "C" void conn_destroy (void *cls) {
     open_connections--;
     LOGD("Open connections: %i", open_connections);
     if (open_connections == 0) {
+        if (nofreeze && use_video && remote_clock_offset != 0 && !reset_loop) {
+            LOGI("FIX: Last client disconnected, resetting video pipeline");
+            close_window = true;
+            full_video_reset = true;
+            reset_httpd = true;
+            relaunch_video = true;
+            reset_loop = true;
+        }
         remote_clock_offset = 0;
         if (use_audio) {
             audio_renderer_stop();
