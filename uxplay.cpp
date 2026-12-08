@@ -1,3 +1,4 @@
+#include <atomic>
 /**
  * RPiPlay - An open-source AirPlay mirroring server for Raspberry Pi
  * Copyright (C) 2019 Florian Draschbacher
@@ -198,6 +199,8 @@ static guint gst_hls_position_id = 0;
 static bool preserve_connections = false;
 static guint missed_feedback_limit = MISSED_FEEDBACK_LIMIT;
 static guint missed_feedback = 0;
+static guint video_timeout_seconds = 0;
+static std::atomic<gint64> last_video_us{0};
 static guint playbin_version = DEFAULT_PLAYBIN_VERSION;
 static bool reset_httpd = false;
 static bool monitor_progress = false;
@@ -659,6 +662,24 @@ static void dump_video_to_file(unsigned char *data, int datalen) {
 }
 
 static gboolean feedback_callback(gpointer loop) {
+    if (video_timeout_seconds && open_connections && !reset_loop) {
+        gint64 last = last_video_us.load(std::memory_order_relaxed);
+        if (last > 0 &&
+            g_get_monotonic_time() - last >=
+                (gint64)video_timeout_seconds * G_USEC_PER_SEC &&
+            last_video_us.compare_exchange_strong(
+                last, 0, std::memory_order_relaxed)) {
+            LOGI("WATCHDOG: No video data for %u seconds, resetting connection",
+                 video_timeout_seconds);
+            close_window = true;
+            full_video_reset = true;
+            reset_httpd = true;
+            relaunch_video = true;
+            g_main_loop_quit((GMainLoop *) loop);
+            return TRUE;
+        }
+    }
+
     if (open_connections) {
         if (missed_feedback_limit && missed_feedback > missed_feedback_limit) {
             LOGI("***ERROR lost connection with client (network problem?)");
@@ -870,6 +891,7 @@ static void main_loop()  {
     }
 
     missed_feedback = 0;
+    last_video_us.store(0, std::memory_order_relaxed);
     guint feedback_watch_id = g_timeout_add_seconds(1, (GSourceFunc) feedback_callback, (gpointer) loop);
     guint reset_watch_id = g_timeout_add(100, (GSourceFunc) reset_callback, (gpointer) loop);
 
@@ -1178,6 +1200,7 @@ static void print_info (char *name) {
     printf("-ca [<fn>]In Audio (ALAC) mode, render cover-art [or write to file <fn>]\n");
     printf("-md <fn>  In Airplay Audio (ALAC) mode, write metadata text to file <fn>\n");
     printf("-reset n  Reset after n seconds of client silence (default n=%d, 0=never)\n", MISSED_FEEDBACK_LIMIT);
+    printf("-video-timeout n  Reset after n seconds without video data (0=off)\\n");
     printf("-nofreeze Do NOT leave frozen screen in place after reset\n");
     printf("-nc       Do NOT  Close video window when client stops mirroring\n");
     printf("-nc no    Cancel the -nc option (DO close video window) \n");
@@ -1917,6 +1940,15 @@ static void parse_arguments (int argc, char *argv[]) {
             fullscreen = true;
         } else if (arg == "-FPSdata") {
             show_client_FPS_data = true;
+        } else if (arg == "-video-timeout") {
+            if (i + 1 >= argc ||
+                !option_has_value(i, argc, arg, argv[i+1])) {
+                exit(1);
+            }
+            if (!get_value(argv[++i], &video_timeout_seconds)) {
+                fprintf(stderr, "Invalid video timeout\\n");
+                exit(1);
+            }
         } else if (arg == "-reset") {
             if (!option_has_value(i, argc, arg, argv[i+1])) exit(1);
             /* now using feedback  (every 1 sec ) instead of ntp timeouts (every 3 secs) to detect offline client and reset connections */
@@ -2629,6 +2661,7 @@ static bool check_blocked_client(char *deviceid) {
 //to be simplified
 
 extern "C" void video_reset(void *cls, reset_type_t type) {
+    last_video_us.store(0, std::memory_order_relaxed);
     switch (type) {
     case RESET_TYPE_NOHOLD:
         LOGD("video_reset: type = NoHold");
@@ -2758,6 +2791,7 @@ extern "C" void conn_destroy (void *cls) {
     open_connections--;
     LOGD("Open connections: %i", open_connections);
     if (open_connections == 0) {
+        last_video_us.store(0, std::memory_order_relaxed);
         if (nofreeze && use_video && remote_clock_offset != 0 && !reset_loop) {
             LOGI("FIX: Last client disconnected, resetting video pipeline");
             close_window = true;
@@ -2864,6 +2898,10 @@ extern "C" void audio_process (void *cls, raop_ntp_t *ntp, audio_decode_struct *
 }
 
 extern "C" void video_process (void *cls, raop_ntp_t *ntp, video_decode_struct *data) {
+    if (video_timeout_seconds && use_video && data->data_len > 0) {
+        last_video_us.store(g_get_monotonic_time(),
+                            std::memory_order_relaxed);
+    }
     if (dump_video) {
         dump_video_to_file(data->data, data->data_len);
     }
