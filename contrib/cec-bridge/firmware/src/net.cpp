@@ -353,8 +353,17 @@ void setup_routes() {
     json_escape(j, g_host);
     j += "\"}";
     server.send(200, "application/json", j);
-    g_pending_connect_at = millis() + 1500;
+    // Nicht sofort verbinden: Beim STA-Connect wechselt der AP auf den Kanal des Heimnetzes,
+    // der Client fliegt raus und das Captive-Portal-Fenster schließt sich, bevor der Token
+    // gelesen wurde. Verbunden wird erst nach /setup/connect (Knopf "Token notiert").
     emit("ev wifi setup saved ssid=%s", g_ssid.c_str());
+  });
+  server.on("/setup/connect", HTTP_POST, []() {
+    if (!from_ap() && !require_auth()) return;
+    if (!g_ssid.length()) return server.send(400, "application/json", "{\"ok\":false,\"reply\":\"err keine SSID\"}");
+    server.send(200, "application/json", "{\"ok\":true,\"reply\":\"ok connecting\"}");
+    g_pending_connect_at = millis() + 1500;
+    emit("ev wifi setup connect ssid=%s", g_ssid.c_str());
   });
   // Aktuelle Zugangsdaten für die Setup-Seite: nur über den eigenen AP (oder mit Token)
   server.on("/setup/info", HTTP_GET, []() {

@@ -87,17 +87,17 @@ static const char kSetupUi[] PROGMEM = R"HTML(<!doctype html>
 <style>body{margin:0;font:15px/1.4 system-ui,sans-serif;background:#111418;color:#e6e6e6}
 main{max-width:420px;margin:0 auto;padding:20px}h1{font-size:18px}label{display:block;margin:12px 0 4px;color:#8a9099;font-size:13px}
 input,select,button{width:100%;box-sizing:border-box;padding:10px;border-radius:6px;border:1px solid #2a313a;background:#0d1014;color:#e6e6e6;font-size:15px}
-button{background:#3b82f6;border:0;margin-top:16px;cursor:pointer}small{color:#8a9099}#msg{margin-top:16px;white-space:pre-wrap}
+button{background:#3b82f6;border:0;margin-top:16px;cursor:pointer}small{color:#8a9099}#msg{margin-top:12px;white-space:pre-wrap}#msg:empty{display:none}#msg{background:#1b2027;border:1px solid #3b82f6;border-radius:8px;padding:10px}
 code{background:#0d1014;padding:2px 4px;border-radius:4px;word-break:break-all}</style></head><body><main>
 <h1>CEC-Bridge: WLAN einrichten</h1>
 <div id="cur" style="background:#1b2027;border-radius:8px;padding:10px;font-size:13px">…</div>
+<div id="msg"></div>
 <label>Netzwerk</label><select id="list" onchange="if(this.value)ssid.value=this.value"><option value="">Suche läuft…</option></select>
 <label>SSID</label><input id="ssid" autocomplete="off">
 <label>Passwort</label><input id="psk" type="password" autocomplete="off">
 <label>API-Token <small>(optional, leer = vorhandenen behalten)</small></label><input id="token" autocomplete="off">
 <label>Hostname <small>(optional, Standard tvcec)</small></label><input id="hostname" autocomplete="off">
-<button onclick="save()">Speichern und verbinden</button>
-<div id="msg"></div></main>
+<button onclick="save()">Speichern</button></main>
 <script>
 const $=id=>document.getElementById(id);
 async function scan(){try{const r=await fetch('/setup/scan');const l=await r.json();l.sort((a,b)=>b.rssi-a.rssi);
@@ -107,11 +107,13 @@ async function save(){const b=new URLSearchParams();for(const k of['ssid','psk',
  $('msg').textContent='Speichere…';
  try{const r=await fetch('/setup/save',{method:'POST',body:b});const j=await r.json();
  if(!j.ok){$('msg').textContent=j.reply;return}
- $('msg').innerHTML='Gespeichert. API-Token (notieren!):\n<code>'+j.token+'</code>\n\nVerbinde mit '+$('ssid').value.replace(/</g,'&lt;')+' …';
- poll(j.host)}catch(e){$('msg').textContent='Fehler: '+e}}
+ $('msg').innerHTML='Gespeichert. API-Token (jetzt notieren!):\n<code style="font-size:17px">'+j.token+'</code>\n\nBeim Verbinden wechselt der Setup-AP den Kanal, dieses Fenster kann sich dann schließen. Der Token steht auch oben und nach erneutem Verbinden mit dem Setup-AP wieder hier.<button onclick="conn(\''+j.host+'\')">Token notiert, jetzt verbinden</button>';
+ cur();scrollTo(0,0)}catch(e){$('msg').textContent='Fehler: '+e}}
+async function conn(host){try{await fetch('/setup/connect',{method:'POST'})}catch(e){}
+ $('msg').innerHTML='Verbinde mit '+$('ssid').value.replace(/</g,'&lt;')+' …';poll(host)}
 async function poll(host){for(let i=0;i<20;i++){await new Promise(r=>setTimeout(r,2000));
  try{const j=await(await fetch('/setup/state')).json();if(j.state=='connected'){$('msg').innerHTML+='\n\nVerbunden: http://'+j.ip+'/ bzw. http://'+host+'.local/\nDer Setup-AP schaltet sich gleich ab.';return}}catch(e){}}
- $('msg').innerHTML+='\n\nKeine Verbindung. Passwort prüfen und erneut speichern.'}
+ $('msg').innerHTML+='\n\nKeine Antwort. Entweder verbunden (dann ist der AP weg, Web-UI unter http://'+host+'.local/) oder Passwort falsch (dann kommt der AP nach 45 s–2 min wieder).'}
 async function cur(){try{const j=await(await fetch('/setup/info')).json();
  $('cur').innerHTML='API-Token: <code>'+j.token+'</code><br>WLAN: '+(j.ssid||'–')+' ('+j.state+')<br>Web-UI: http://'+j.host+'.local/';
  $('hostname').placeholder=j.host}catch(e){$('cur').textContent=''}}

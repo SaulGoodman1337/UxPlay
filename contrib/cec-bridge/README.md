@@ -119,7 +119,7 @@ Konfiguration: `CEC_GPIO` (Standard 5), `PWRBTN_GPIO` (Standard −1 = aus) und
 Captive Portal die Seite `http://192.168.4.1/setup`. Ein DNS-Catch-all leitet jeden Hostnamen
 dorthin um, die Captive-Erkennung von iOS, macOS und Android springt also von selbst an. Auf
 der Seite gibt es eine Liste der gefundenen Netze, dazu Felder für SSID, Passwort und optional
-Token und Hostname. Nach dem Speichern zeigt sie den API-Token und verbindet sich. Steht die
+Token und Hostname. Oben steht immer der aktuelle API-Token. „Speichern“ zeigt ihn noch einmal, verbunden wird erst nach „Token notiert, jetzt verbinden“, weil der AP beim Verbinden den Kanal wechselt und das Captive-Portal-Fenster dabei zugeht. Steht die
 Verbindung, geht der AP nach 30 s aus. `/setup` ist ohne Token nur über den eigenen AP
 erreichbar, aus dem LAN braucht es den Token.
 
