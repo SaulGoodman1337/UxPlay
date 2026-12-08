@@ -23,20 +23,14 @@ step() { printf '\n==> %s\n' "$*"; }
 
 step "Abhängigkeiten"
 # deb-src für trixie, trixie-updates und trixie-security, damit "apt-get source"
-# die aktuelle (ggf. sicherheitsaktualisierte) Version liefert.
-cat > /etc/apt/sources.list.d/debian-src.sources <<'EOF'
-Types: deb-src
-URIs: http://deb.debian.org/debian
-Suites: trixie trixie-updates
-Components: main
-Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
-
-Types: deb-src
-URIs: http://deb.debian.org/debian-security
-Suites: trixie-security
-Components: main
-Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
-EOF
+# die aktuelle (ggf. sicherheitsaktualisierte) Version liefert. Die vorhandenen
+# Einträge in debian.sources (deb822) bekommen zusätzlich den Typ deb-src; eine
+# eigene Quelldatei würde mit deren Signed-By kollidieren.
+if [[ -f /etc/apt/sources.list.d/debian.sources ]]; then
+    sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/debian.sources
+else
+    sed -n 's/^deb /deb-src /p' /etc/apt/sources.list > /etc/apt/sources.list.d/deb-src.list
+fi
 apt-get update -q
 apt-get install -y -q --no-install-recommends \
     build-essential cmake pkg-config git ca-certificates dpkg-dev patch file \
