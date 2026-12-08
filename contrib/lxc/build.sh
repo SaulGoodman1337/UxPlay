@@ -43,7 +43,12 @@ apt-get install -y -q --no-install-recommends \
 rm -rf "$WORK"; mkdir -p "$WORK" "$DIST"
 
 step "UxPlay"
-cmake -S "$REPO" -B "$WORK/uxplay" -DCMAKE_BUILD_TYPE=Release -DNO_X11_DEPS=ON
+# Zielprozessor: Intel Haswell (i3-4010U im NUC). lib/CMakeLists.txt setzt auf x86
+# sonst -march=native, also die CPU des Build-Rechners (GitHub-Runner: AVX-512).
+# Das führt auf Haswell zu SIGILL. Deshalb NO_MARCH_NATIVE und Haswell explizit.
+TARGET_CFLAGS=${TARGET_CFLAGS:--O3 -march=haswell -mtune=haswell}
+cmake -S "$REPO" -B "$WORK/uxplay" -DCMAKE_BUILD_TYPE=Release -DNO_X11_DEPS=ON \
+    -DNO_MARCH_NATIVE=ON -DCMAKE_C_FLAGS="$TARGET_CFLAGS" -DCMAKE_CXX_FLAGS="$TARGET_CFLAGS"
 cmake --build "$WORK/uxplay" -j"$(nproc)"
 UXPLAY_VERSION=$(sed -n 's/^#define VERSION "\(.*\)"/\1/p' "$REPO/uxplay.cpp")
 "$WORK/uxplay/uxplay" -h > "$WORK/uxplay-help.txt" 2>&1 || true
@@ -66,7 +71,7 @@ for p in "$REPO"/contrib/lxc/gstreamer/patches/*.patch; do
 done
 
 # Nur die zwei benötigten Ziele; alle automatischen Features aus.
-meson setup "$GST_SRC/build-lxc" "$GST_SRC" --buildtype=release --wrap-mode=nofallback \
+CFLAGS="$TARGET_CFLAGS" meson setup "$GST_SRC/build-lxc" "$GST_SRC" --buildtype=release --wrap-mode=nofallback \
     -Dauto_features=disabled -Dintrospection=disabled -Dtests=disabled -Dexamples=disabled \
     -Dnls=disabled -Dkms=enabled
 SOVERSION_FILE=$(cd "$GST_SRC/build-lxc" && ninja -t targets all | sed -n 's|^\(gst-libs/gst/codecs/libgstcodecs-1.0.so.0.[0-9.]*\):.*|\1|p' | head -1)
@@ -97,6 +102,16 @@ done
 LD_LIBRARY_PATH="$PKG/lib" ldd "$GSTVA" | grep -q "$PKG/lib/libgstcodecs" || { echo "libgstva lädt nicht die gepatchte libgstcodecs"; exit 1; }
 grep -aq "ATOMIC: submitted fb" "$PKG/plugins/libgstkms.so" || { echo "Atomic-Patch fehlt im kmssink"; exit 1; }
 grep -aq "video stream ended" "$PKG/bin/uxplay" || { echo "Watchdog-Fix fehlt im Binary"; exit 1; }
+# Haswell kennt AVX2, aber kein AVX-512 und keine Befehle späterer Generationen.
+# Gesucht wird nach EVEX-Merkmalen (zmm, xmm/ymm 16-31, Maskenregister k1-k7) und
+# nach ADX, RDSEED, SHA, VNNI, CLFLUSHOPT. Treffer brechen auf Haswell mit SIGILL ab.
+apt-get install -y -q --no-install-recommends binutils >/dev/null
+NON_HASWELL='%zmm|%[xy]mm(1[6-9]|2[0-9]|3[01])\b|%k[1-7]\b|\b(adcx|adox|rdseed|sha1[a-z0-9]*|sha256[a-z0-9]*|vpdpbusd|clflushopt)\b'
+for f in "$PKG/bin/uxplay" "$PKG/lib/$CODECS" "$PKG/plugins/libgstkms.so"; do
+    n=$(objdump -d --no-show-raw-insn "$f" | grep -cE "$NON_HASWELL" || true)
+    [[ "$n" -eq 0 ]] || { echo "$(basename "$f"): $n Befehle, die Haswell nicht kennt"; exit 1; }
+    echo "Haswell-kompatibel: $(basename "$f")"
+done
 
 {
     echo "name=$NAME"
@@ -104,6 +119,7 @@ grep -aq "video stream ended" "$PKG/bin/uxplay" || { echo "Watchdog-Fix fehlt im
     echo "git_commit=$(git -C "$REPO" rev-parse HEAD)"
     echo "gst_plugins_bad_debian=$GST_DEB_VERSION"
     echo "gstreamer_build=$(pkg-config --modversion gstreamer-1.0)"
+    echo "target_cflags=$TARGET_CFLAGS"
     echo "gst_patches=$(cd "$REPO/contrib/lxc/gstreamer/patches" && ls *.patch | tr '\n' ' ')"
     echo "built=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo "builder=${GITHUB_SERVER_URL:-local}${GITHUB_REPOSITORY:+/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID}"
