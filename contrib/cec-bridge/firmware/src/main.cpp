@@ -372,6 +372,7 @@ static void feature_abort(uint8_t dest, uint8_t op, uint8_t reason) {
 // Logische Adresse per Polling holen (Spec 10.2.1): Header-only-Frame an die
 // Kandidatenadresse; NACK heißt frei.
 static void allocate_la() {
+  if (!cec::ready()) return;
   static const uint8_t candidates[] = {4, 8, 11};
   uint8_t got = cec::kUnregistered;
   cec::set_logical_address(cec::kUnregistered);
@@ -641,7 +642,11 @@ static void cmd_status(Print &out) {
   char pa[16];
   pa_str(g_pa, pa, sizeof(pa));
   cec::Stats s = cec::stats();
-  out.printf("ok la=%u pa=%s active=%d tv=%s line=%s gpio=%d name=\"%s\" rx=%u rxerr=%u rxovf=%u tx=%u nack=%u arb=%u "
+  int ecode;
+  const char *estep = cec::init_error(&ecode);
+  out.printf("ok cec=%s", cec::ready() ? "ready" : estep);
+  if (!cec::ready()) out.printf("/0x%x", ecode);
+  out.printf(" la=%u pa=%s active=%d tv=%s line=%s gpio=%d name=\"%s\" rx=%u rxerr=%u rxovf=%u tx=%u nack=%u arb=%u "
              "txerr=%u acks=%u heap=%u uptime=%lu",
              la(), pa, g_active, names::power_status(g_tv_power), cec::line_high() ? "high" : "low", CEC_GPIO, g_osd,
              s.rx_frames, s.rx_errors, s.rx_overflow, s.tx_frames, s.tx_nack, s.tx_arb_lost, s.tx_errors,
@@ -1158,6 +1163,24 @@ static void pump_serial() {
   }
 }
 
+// CEC-Treiber starten; schlägt das fehl, laufen USB, WLAN und OTA trotzdem
+// weiter und loop() versucht es alle 10 s erneut.
+static bool try_cec_init() {
+  static bool reported = false;
+  if (cec::ready()) return true;
+  if (!cec::begin(CEC_GPIO, CEC_INTERNAL_PULLUP)) {
+    int code;
+    const char *step = cec::init_error(&code);
+    if (!reported) emit("ev cec-init-failed step=%s err=0x%x (%s)", step, code, esp_err_to_name(code));
+    reported = true;
+    return false;
+  }
+  emit("ev cec-ready gpio=%d", CEC_GPIO);
+  delay(50);
+  allocate_la();
+  return true;
+}
+
 void setup() {
   Serial.begin(115200);  // USB-CDC: Baudrate egal
 
@@ -1174,19 +1197,18 @@ void setup() {
 
   g_fs_ok = LittleFS.begin(true);  // formatiert beim ersten Start
 
-  if (!cec::begin(CEC_GPIO, CEC_INTERNAL_PULLUP)) {
-    for (;;) {
-      Serial.printf("ev fatal cec-init-failed gpio=%d\n", CEC_GPIO);
-      delay(2000);
-    }
-  }
-  delay(100);
   emit("ev boot %s gpio=%d fs=%d", kVersion, CEC_GPIO, g_fs_ok);
-  allocate_la();
-  net_begin();
+  net_begin();  // WLAN/OTA/Web zuerst: bleiben auch ohne funktionierendes CEC erreichbar
+  try_cec_init();
+
 }
 
 void loop() {
+  static uint32_t last_init_try = 0;
+  if (!cec::ready() && millis() - last_init_try > 10000) {
+    last_init_try = millis();
+    try_cec_init();
+  }
   cec::service();
   app_pump();
   pump_serial();
@@ -1204,7 +1226,7 @@ void loop() {
 
   // Ohne logische Adresse (z. B. TV beim Booten stromlos) alle 30 s neu versuchen
   static uint32_t last_try = 0;
-  if (la() == cec::kUnregistered && cec::line_high() && millis() - last_try > 30000) {
+  if (cec::ready() && la() == cec::kUnregistered && cec::line_high() && millis() - last_try > 30000) {
     last_try = millis();
     allocate_la();
   }

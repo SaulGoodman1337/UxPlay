@@ -33,6 +33,7 @@ enum class TxResult : uint8_t {
   LineError, // Leitung wich außerhalb der Arbitrierung ab
   Busy,      // Leitung wurde nicht frei
   Timeout,   // interner Fehler: Zustandsmaschine hängt
+  NotReady,  // begin() war (noch) nicht erfolgreich
 };
 
 const char *tx_result_name(TxResult r);
@@ -49,7 +50,11 @@ struct Stats {
 };
 
 // gpio: 0..31 (direkter Registerzugriff). pullup: interner Pull-up (~45 kΩ).
+// Darf nach einem Fehler erneut aufgerufen werden.
 bool begin(int gpio, bool pullup);
+bool ready();
+// Fehlgeschlagener Initialisierungsschritt und ESP-Fehlercode
+const char *init_error(int *code);
 
 void set_logical_address(uint8_t la);
 uint8_t logical_address();

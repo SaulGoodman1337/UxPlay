@@ -24,8 +24,14 @@ bool IRAM_ATTR isr(void *arg) {
 
 }  // namespace
 
-bool oneshot_init(int id, oneshot_cb_t cb) {
-  if (id < 0 || id > 1) return false;
+int intr_flags(bool fallback) {
+  // Level 2/3 liegen über WLAN und Systimer (Level 1). Freie Level-3-Vektoren
+  // sind auf dem S2 knapp, deshalb nie nur Level 3 verlangen.
+  return ESP_INTR_FLAG_IRAM | (fallback ? ESP_INTR_FLAG_LOWMED : (ESP_INTR_FLAG_LEVEL2 | ESP_INTR_FLAG_LEVEL3));
+}
+
+int oneshot_init(int id, oneshot_cb_t cb) {
+  if (id < 0 || id > 1) return ESP_ERR_INVALID_ARG;
   Slot &s = g_slots[id];
   s.cb = cb;
   timer_config_t c = {};
@@ -35,12 +41,14 @@ bool oneshot_init(int id, oneshot_cb_t cb) {
   c.alarm_en = TIMER_ALARM_EN;
   c.auto_reload = TIMER_AUTORELOAD_DIS;
   c.intr_type = TIMER_INTR_LEVEL;
-  if (timer_init(s.group, s.idx, &c) != ESP_OK) return false;
+  esp_err_t e = timer_init(s.group, s.idx, &c);
+  if (e != ESP_OK) return e;
   timer_set_counter_value(s.group, s.idx, 0);
   timer_set_alarm_value(s.group, s.idx, kFarAway);
-  if (timer_isr_callback_add(s.group, s.idx, isr, &s, ESP_INTR_FLAG_IRAM | ESP_INTR_FLAG_LEVEL3) != ESP_OK)
-    return false;
-  return timer_start(s.group, s.idx) == ESP_OK;
+  e = timer_isr_callback_add(s.group, s.idx, isr, &s, intr_flags(false));
+  if (e != ESP_OK) e = timer_isr_callback_add(s.group, s.idx, isr, &s, intr_flags(true));
+  if (e != ESP_OK) return e;
+  return timer_start(s.group, s.idx);
 }
 
 void IRAM_ATTR oneshot_start(int id, int64_t delay_us) {

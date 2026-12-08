@@ -73,7 +73,6 @@ struct RxState {
 RxState g_rx;
 
 volatile bool g_ack_driving = false;
-constexpr int kAckTimer = 0;
 
 // ---- Senden -----------------------------------------------------------------
 enum class TxPhase : uint8_t { StartRelease, BitLow, ReleaseOne, Sample, ReleaseZero };
@@ -89,7 +88,13 @@ struct TxState {
   TxResult result;
 };
 TxState g_tx;
-constexpr int kTxTimer = 1;
+// Ein Hardware-Timer für ACK-Freigabe und Sende-Zustandsmaschine: beides kann
+// nie gleichzeitig laufen (gesendet wird erst, wenn kein ACK mehr gehalten wird;
+// während eigener Frames wird nicht geACKt). Spart einen Interrupt-Vektor.
+constexpr int kTimer = 0;
+bool g_ready = false;
+const char *g_err_step = "not-started";
+int g_err_code = 0;
 bool g_tx_woken = false;  // xSemaphoreGiveFromISR hat einen Task geweckt
 SemaphoreHandle_t g_tx_done = nullptr;
 int64_t g_last_tx_end = 0;
@@ -135,7 +140,7 @@ void IRAM_ATTR gpio_isr(void *) {
       g_ack_driving = true;
       g_stats.acks_sent++;
       int64_t d = kZeroLow - (esp_timer_get_time() - now);
-      cec_hal::oneshot_start(kAckTimer, d > 50 ? d : 50);
+      cec_hal::oneshot_start(kTimer, d > 50 ? d : 50);
     }
     return;
   }
@@ -208,7 +213,7 @@ inline uint8_t IRAM_ATTR tx_bit(uint16_t idx) {
 
 void IRAM_ATTR tx_schedule(int64_t at, TxPhase next) {
   g_tx.phase = next;
-  cec_hal::oneshot_start(kTxTimer, at - esp_timer_get_time());
+  cec_hal::oneshot_start(kTimer, at - esp_timer_get_time());
 }
 
 void IRAM_ATTR tx_finish(TxResult r) {
@@ -238,7 +243,8 @@ void IRAM_ATTR tx_next_bit() {
 
 void IRAM_ATTR tx_step();
 
-bool IRAM_ATTR tx_timer_cb() {
+bool IRAM_ATTR timer_cb() {
+  if (g_ack_driving) return ack_timer_cb();
   g_tx_woken = false;
   tx_step();
   return g_tx_woken;
@@ -349,36 +355,70 @@ const char *tx_result_name(TxResult r) {
     case TxResult::LineError: return "line-error";
     case TxResult::Busy: return "busy";
     case TxResult::Timeout: return "timeout";
+    case TxResult::NotReady: return "cec-not-ready";
   }
   return "?";
 }
 
+// Initialisierung in Stufen; bei Fehler kann begin() später erneut aufgerufen
+// werden und macht beim fehlgeschlagenen Schritt weiter.
 bool begin(int gpio, bool pullup) {
-  if (gpio < 0 || gpio > 31) return false;
-  g_gpio = gpio;
-  g_mask = 1u << gpio;
-  memset(&g_rx, 0, sizeof(g_rx));
-  memset(&g_stats, 0, sizeof(g_stats));
+  static int stage = 0;
+  auto fail = [](const char *step, int code) {
+    g_err_step = step;
+    g_err_code = code;
+    return false;
+  };
+  if (g_ready) return true;
+  if (gpio < 0 || gpio > 31) return fail("bad-gpio", gpio);
+  if (stage == 0) {
+    g_gpio = gpio;
+    g_mask = 1u << gpio;
+    memset(&g_rx, 0, sizeof(g_rx));
+    memset(&g_stats, 0, sizeof(g_stats));
+    release();  // Ausgangsregister auf 1 = loslassen, bevor der Pin Ausgang wird
+    gpio_config_t cfg = {};
+    cfg.pin_bit_mask = 1ull << gpio;
+    cfg.mode = GPIO_MODE_INPUT_OUTPUT_OD;
+    cfg.pull_up_en = pullup ? GPIO_PULLUP_ENABLE : GPIO_PULLUP_DISABLE;
+    cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    cfg.intr_type = GPIO_INTR_ANYEDGE;
+    esp_err_t e = gpio_config(&cfg);
+    if (e != ESP_OK) return fail("gpio-config", e);
+    release();
+    g_tx_done = xSemaphoreCreateBinary();
+    if (!g_tx_done) return fail("semaphore", 0);
+    stage = 1;
+  }
+  if (stage == 1) {
+    int e = cec_hal::oneshot_init(kTimer, &timer_cb);
+    if (e != 0) return fail("timer", e);
+    stage = 2;
+  }
+  if (stage == 2) {
+    g_level = read_line();
+    g_last_edge = esp_timer_get_time();
+    esp_err_t e = gpio_install_isr_service(cec_hal::intr_flags(false));
+    if (e != ESP_OK && e != ESP_ERR_INVALID_STATE) e = gpio_install_isr_service(cec_hal::intr_flags(true));
+    if (e != ESP_OK && e != ESP_ERR_INVALID_STATE) return fail("gpio-isr-service", e);  // INVALID_STATE: schon da
+    stage = 3;
+  }
+  if (stage == 3) {
+    esp_err_t e = gpio_isr_handler_add((gpio_num_t)gpio, gpio_isr, nullptr);
+    if (e != ESP_OK) return fail("gpio-isr-handler", e);
+    stage = 4;
+  }
+  g_ready = true;
+  g_err_step = "ok";
+  g_err_code = 0;
+  return true;
+}
 
-  release();  // Ausgangsregister auf 1 = loslassen, bevor der Pin Ausgang wird
-  gpio_config_t cfg = {};
-  cfg.pin_bit_mask = 1ull << gpio;
-  cfg.mode = GPIO_MODE_INPUT_OUTPUT_OD;
-  cfg.pull_up_en = pullup ? GPIO_PULLUP_ENABLE : GPIO_PULLUP_DISABLE;
-  cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
-  cfg.intr_type = GPIO_INTR_ANYEDGE;
-  if (gpio_config(&cfg) != ESP_OK) return false;
-  release();
+bool ready() { return g_ready; }
 
-  g_tx_done = xSemaphoreCreateBinary();
-  if (!cec_hal::oneshot_init(kAckTimer, &ack_timer_cb)) return false;
-  if (!cec_hal::oneshot_init(kTxTimer, &tx_timer_cb)) return false;
-
-  g_level = read_line();
-  g_last_edge = esp_timer_get_time();
-  esp_err_t e = gpio_install_isr_service(ESP_INTR_FLAG_LEVEL3 | ESP_INTR_FLAG_IRAM);
-  if (e != ESP_OK && e != ESP_ERR_INVALID_STATE) return false;  // INVALID_STATE: schon installiert
-  return gpio_isr_handler_add((gpio_num_t)gpio, gpio_isr, nullptr) == ESP_OK;
+const char *init_error(int *code) {
+  if (code) *code = g_err_code;
+  return g_err_step;
 }
 
 void set_logical_address(uint8_t la) { g_la = la & 0x0F; }
@@ -392,6 +432,7 @@ bool receive(Frame &out) {
 }
 
 TxResult transmit(const uint8_t *data, size_t len, uint8_t retries) {
+  if (!g_ready) return TxResult::NotReady;
   if (len < 1 || len > kMaxFrame) return TxResult::LineError;
   memcpy(g_tx.data, data, len);
   g_tx.len = len;
@@ -410,7 +451,7 @@ TxResult transmit(const uint8_t *data, size_t len, uint8_t retries) {
     // Startbit läuft schon (wait_free_and_start hat low gezogen)
     tx_schedule(g_tx.t0 + kStartLow, TxPhase::StartRelease);
     if (xSemaphoreTake(g_tx_done, pdMS_TO_TICKS(700)) != pdTRUE) {
-      cec_hal::oneshot_stop(kTxTimer);
+      cec_hal::oneshot_stop(kTimer);
       release();
       g_tx_active = false;
       r = TxResult::Timeout;
@@ -440,6 +481,7 @@ TxResult transmit(const uint8_t *data, size_t len, uint8_t retries) {
 }
 
 void service() {
+  if (!g_ready) return;
   int64_t now = esp_timer_get_time();
   portENTER_CRITICAL(&g_mux);
   if (g_rx.active && (now - g_last_edge) > kRxMaxBitPeriod + 1000) {
@@ -449,10 +491,10 @@ void service() {
   portEXIT_CRITICAL(&g_mux);
 }
 
-bool line_high() { return read_line(); }
+bool line_high() { return g_ready && read_line(); }
 
 uint32_t line_low_for_us() {
-  if (read_line()) return 0;
+  if (!g_ready || read_line()) return 0;
   return (uint32_t)(esp_timer_get_time() - g_last_edge);
 }
 

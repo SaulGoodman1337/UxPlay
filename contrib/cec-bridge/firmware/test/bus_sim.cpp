@@ -44,7 +44,8 @@ BaseType_t xSemaphoreGiveFromISR(SemaphoreHandle_t s, BaseType_t*w){s->v=true; i
 // Hardware-Timer-Ersatz: Callback nach delay + Interrupt-Latenz (LAT)
 namespace cec_hal {
 static oneshot_cb_t cbs[2]; static uint64_t gen[2];
-bool oneshot_init(int id, oneshot_cb_t cb){ cbs[id]=cb; return true; }
+int oneshot_init(int id, oneshot_cb_t cb){ cbs[id]=cb; return 0; }
+int intr_flags(bool){ return 0; }
 void oneshot_start(int id, int64_t d){ if(d<2)d=2; uint64_t g=++gen[id]; at(g_now+d+LAT+(rand()%10),[id,g]{ if(gen[id]==g) cbs[id](); }); }
 void oneshot_stop(int id){ ++gen[id]; }
 }
