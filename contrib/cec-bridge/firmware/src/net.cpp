@@ -334,10 +334,19 @@ void setup_routes() {
   });
 
   server.on("/api/cmd", HTTP_ANY, []() {
-    String c = server.hasArg("cmd") ? server.arg("cmd") : server.arg("plain");
+    // Befehl aus ?cmd=, aus einem text/plain-Body ("plain") oder aus einem
+    // x-www-form-urlencoded-Body ohne "=" (curl --data 'tx 40:36'): den parst der
+    // WebServer als einzelnes Argument mit dem Befehl als Name und leerem Wert.
+    String c;
+    if (server.hasArg("cmd"))
+      c = server.arg("cmd");
+    else if (server.hasArg("plain"))
+      c = server.arg("plain");
+    else if (server.args() == 1 && !server.arg(0).length())
+      c = server.argName(0);
     c.trim();
     if (!c.length()) {
-      return server.send(400, "application/json", "{\"ok\":false,\"reply\":\"err empty\"}");
+      return server.send(400, "application/json", "{\"ok\":false,\"reply\":\"err empty\",\"data\":{},\"lines\":[]}");
     }
     send_cmd(c);
   });
@@ -408,7 +417,7 @@ void setup_routes() {
       server.sendHeader("Location", "/setup", true);
       return server.send(302, "text/plain", "");
     }
-    server.send(404, "application/json", "{\"ok\":false,\"reply\":\"err not-found\"}");
+    server.send(404, "application/json", "{\"ok\":false,\"reply\":\"err not-found\",\"data\":{},\"lines\":[]}");
   });
 }
 

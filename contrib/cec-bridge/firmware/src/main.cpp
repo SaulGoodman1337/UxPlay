@@ -86,7 +86,7 @@ static char g_osd[15] = "UxPlay";  // max. 14 Zeichen
 static uint32_t g_vendor = 0x000000;
 static bool g_active = false;      // wir sind Active Source
 static int g_tv_power = -1;        // -1 unbekannt, sonst CEC-Power-Status
-static bool g_show_echo = false;
+static bool g_show_echo = true;  // eigene Frames (tx, ggf. nack) ins Log
 static bool g_line_low_reported = false;
 
 static uint8_t la() { return cec::logical_address(); }

@@ -167,7 +167,7 @@ privates Netz ist das so gewollt. Wer mehr braucht, setzt die Bridge in ein eige
 
 Eine Zeile pro Befehl. Die Antwort besteht aus optionalen Detailzeilen `# …` und zum Schluss
 genau einer Zeile `ok …` oder `err …`. Asynchron kommen `rx …` (empfangener Frame, dekodiert),
-`tx …` (eigene Frames bei `echo 1`) und `ev …` (Ereignisse wie `ev standby from 0`,
+`tx …` (eigene Frames, Standard an, `echo 0` schaltet ab) und `ev …` (Ereignisse wie `ev standby from 0`,
 `ev key vol-up press`, `ev active-source 0`, `ev wifi connected …`).
 
 | Befehl | Wirkung |
@@ -218,7 +218,7 @@ curl "$B/api/log?since=0"            # Ereignisse; "next" als since für den nä
 
 | Pfad | Befehl |
 |---|---|
-| `/api/cmd` | beliebiger Befehl im Body (text/plain) oder als `cmd=` |
+| `/api/cmd` | beliebiger Befehl im Body (`--data`, text/plain oder form-urlencoded) oder als `cmd=` |
 | `/api/status`, `/api/on`, `/api/standby`, `/api/as`, `/api/ivo`, `/api/inactive`, `/api/power` | gleichnamiger Befehl |
 | `/api/tvinfo?la=0`, `/api/scan`, `/api/probe?la=0&all` | Abfragen |
 | `/api/key?name=…&la=0`, `/api/play?name=…`, `/api/learn?name=…&sec=10` | Tasten, Makros |
